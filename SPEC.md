@@ -65,10 +65,11 @@ trigger a close.
 
 ## 6. Settlement
 
-At `ends_at` (or early close):
+At `ends_at` the KAS price used is the **4-hour time-weighted average** of the oracle, so a flash
+move in the final hour cannot swing a payout. An early close uses the current oracle price.
 
 ```
-owed      = units x kWh_price / KAS_price_oracle   (per holder)
+owed      = units x kWh_price / KAS_price_settle   (per holder)
 paid      = min(vault_KAS, sum(owed))              (holders pro rata)
 miner_get = vault_KAS - paid
 ```
@@ -120,8 +121,5 @@ through a locally signing command-line tool and this specification.
 
 ## 12. Open items
 
-- **Settlement during a wick:** if a term ends during the hour a flash move reaches the
-  rate-limited oracle, that settlement uses the moved price. Candidate fix: settle at a short
-  time-weighted average of the oracle (for example 4 hours).
 - Covenant scripts, zkTLS proof checking and mining proofs depend on Kaspa features not yet available.
 - The command-line tool will be added once testnet covenant support allows real transactions.

@@ -16,6 +16,9 @@ pub const EARLY_CLOSE_PCT: u128 = 110;
 pub const VOL_PAUSE: f64 = 0.10;
 /// Oracle pause: oracle and exchange prices more than 5% apart.
 pub const ORACLE_GAP_PAUSE_PPM: Ppm = 50_000;
+/// Expiry settles at the average oracle price over this many hours, so a flash move in the
+/// final hour cannot swing a payout.
+pub const SETTLE_TWAP_HOURS: u64 = 4;
 /// Clear days needed to restart minting.
 pub const RESTART_CLEAR_DAYS: u32 = 3;
 
@@ -128,6 +131,8 @@ pub struct Engine {
     pub pause: PauseState,
     pub node_pool: Sompi,
     pub events: Vec<Event>,
+    /// Oracle prices recorded at each tick: (time, price).
+    pub oracle_log: Vec<(u64, NanoUsd)>,
     next_id: u64,
 }
 
@@ -146,6 +151,7 @@ impl Engine {
             pause: PauseState::default(),
             node_pool: 0,
             events: vec![],
+            oracle_log: vec![(0, kas_price)],
             next_id: 1,
         };
         e.refresh_stats();
@@ -408,11 +414,50 @@ impl Engine {
         vault_value * 10_000 / owed_value
     }
 
+    /// Time-weighted average oracle price over the last `SETTLE_TWAP_HOURS`.
+    pub fn settlement_price(&self) -> NanoUsd {
+        let from = self.now.saturating_sub(SETTLE_TWAP_HOURS * HOUR);
+        let log = &self.oracle_log;
+        if log.len() < 2 || self.now <= from {
+            return self.kas_oracle.price;
+        }
+        // Each recorded price holds until the next record.
+        let mut weighted: u128 = 0;
+        let mut span: u128 = 0;
+        for i in 0..log.len() {
+            let (t0, p) = log[i];
+            let t1 = if i + 1 < log.len() {
+                log[i + 1].0
+            } else {
+                self.now
+            };
+            let a = t0.max(from);
+            let b = t1.min(self.now);
+            if b > a {
+                weighted += p * (b - a) as u128;
+                span += (b - a) as u128;
+            }
+        }
+        if span == 0 {
+            self.kas_oracle.price
+        } else {
+            weighted / span
+        }
+    }
+
     /// Advance the clock to `now` with a new voted KAS median and exchange price.
     /// Applies early closes first, then settles every term that has ended.
     pub fn tick(&mut self, now: u64, voted_kas: NanoUsd, exchange: NanoUsd) {
         self.now = now;
-        self.kas_oracle.update(voted_kas, now);
+        let p = self.kas_oracle.update(voted_kas, now);
+        self.oracle_log.push((now, p));
+        let keep_from = now.saturating_sub(SETTLE_TWAP_HOURS * HOUR);
+        let first_kept = self
+            .oracle_log
+            .iter()
+            .position(|(t, _)| *t >= keep_from)
+            .unwrap_or(0);
+        self.oracle_log.drain(..first_kept.saturating_sub(1));
         self.exchange_price = exchange;
         let ids: Vec<u64> = self
             .vaults
@@ -433,7 +478,11 @@ impl Engine {
     /// Settle a vault: pay holders their kWh value in KAS (holders first), miner gets the rest,
     /// units are destroyed. Holders who opted into rollover start a new term with the same units.
     fn settle(&mut self, id: u64, reason: CloseReason) {
-        let price = self.kas_oracle.price;
+        // Early close acts on the current oracle; normal expiry uses the 4-hour average.
+        let price = match reason {
+            CloseReason::EarlyClose => self.kas_oracle.price,
+            CloseReason::Expired => self.settlement_price(),
+        };
         let kwh_next = self.kwh_today;
         let v = self.vault(id).unwrap().clone();
 

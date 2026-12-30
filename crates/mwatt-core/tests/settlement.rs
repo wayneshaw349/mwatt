@@ -37,7 +37,8 @@ fn end_of_term_dispenses_kas_and_destroys_units() {
     assert_eq!(e.outstanding_units(), units(100.0));
     let paid_in = before - e.balance("alice");
 
-    hold(&mut e, 23, 0.0221);
+    hold(&mut e, 1, 0.0221);
+    hold(&mut e, 22, 0.0221);
     assert_eq!(
         e.outstanding_units(),
         units(100.0),
@@ -48,7 +49,7 @@ fn end_of_term_dispenses_kas_and_destroys_units() {
     assert_eq!(e.outstanding_units(), 0, "units must disappear at term end");
     assert_eq!(e.vault(v).unwrap().closed, Some(CloseReason::Expired));
     let got = e.balance("alice") - (before - paid_in);
-    let expected = kas_for_units(units(100.0), usd(0.045), e.kas_oracle.price);
+    let expected = kas_for_units(units(100.0), usd(0.045), e.settlement_price());
     assert_eq!(got, expected, "holder gets 100 kWh of value in KAS");
     assert!(
         to_kas(got) > 203.0 && to_kas(got) < 204.0,
@@ -243,4 +244,22 @@ fn wild_market_shortens_term_to_18_hours() {
         .unwrap();
     let v = e.mint("alice", units(10.0), false).unwrap();
     assert_eq!(e.vault(v).unwrap().ends_at, 18 * HOUR);
+}
+
+#[test]
+fn flash_move_in_final_hour_barely_changes_payout() {
+    let mut e = setup(0.05, 0.05);
+    let a0 = e.balance("alice");
+    e.mint("alice", units(100.0), false).unwrap();
+    let paid_in = a0 - e.balance("alice");
+    for _ in 0..23 {
+        hold(&mut e, 1, 0.05);
+    }
+    // The term ends in the hour a -30% flash move reaches the oracle (it can only move 25%).
+    hold(&mut e, 1, 0.035);
+    assert_eq!(e.kas_oracle.price, usd(0.0375));
+    let got = e.balance("alice") - (a0 - paid_in);
+    // At the spot oracle the holder would get 133.3 KAS; the 4-hour average keeps it near 100.
+    assert!(to_kas(got) < 110.0, "got {}", to_kas(got));
+    assert!(to_kas(got) >= 100.0);
 }

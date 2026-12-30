@@ -104,8 +104,8 @@ fn main() {
     let scenarios: Vec<(&str, Box<dyn Fn(u64) -> f64>, Box<dyn Fn(u64) -> f64>)> = vec![
         (
             "A. One-venue 90% wick (market -30% for 1 hour)",
-            Box::new(move |h| if h == 252 { p0 * 0.7 } else { p0 }),
-            Box::new(move |h| if h == 252 { p0 * 0.7 } else { p0 }),
+            Box::new(move |h| if h == 240 { p0 * 0.7 } else { p0 }),
+            Box::new(move |h| if h == 240 { p0 * 0.7 } else { p0 }),
         ),
         (
             "B. 90% over 24 hours, stays down",
