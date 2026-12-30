@@ -40,7 +40,7 @@ impl KasOracle {
 }
 
 /// One oracle node's day-ahead report: the 24-hour average price at each hub
-/// (PJM West, ERCOT North, CAISO SP15), in nano-dollars per kWh.
+/// (NYISO, ERCOT North, CAISO SP15), in nano-dollars per kWh.
 #[derive(Clone, Debug)]
 pub struct NodeReport {
     pub node: String,

@@ -14,8 +14,9 @@ KAS_per_unit = kWh_price / KAS_price
 
 - **KAS price:** the miner-voted median oracle. It may move at most 25% per elapsed hour toward the
   voted median (`KasOracle::update`).
-- **kWh price:** oracle nodes fetch the published day-ahead price for the term day at PJM West,
-  ERCOT North and CAISO SP15 and submit it with a zkTLS proof. Take each node's median across hubs,
+- **kWh price:** oracle nodes fetch the published day-ahead price for the term day from three grid
+  operators with open data terms, NYISO (New York), ERCOT (Texas North hub) and CAISO (California SP15),
+  and submit it with a zkTLS proof. Take each node's median across hubs,
   then the median across nodes with valid proofs. Clamp to +/-20% of the previous day
   (`aggregate_kwh`). The price is fixed at mint for the whole term.
 - Miners vote only the KAS price. Exchange prices are used only for the oracle pause. No price is
@@ -121,5 +122,7 @@ through a locally signing command-line tool and this specification.
 
 ## 12. Open items
 
+- **Data terms:** PJM's Data Miner terms forbid redistribution without PJM membership, so PJM is not
+  used. Confirm the current terms of NYISO, ERCOT and CAISO before any launch.
 - Covenant scripts, zkTLS proof checking and mining proofs depend on Kaspa features not yet available.
 - The command-line tool will be added once testnet covenant support allows real transactions.
