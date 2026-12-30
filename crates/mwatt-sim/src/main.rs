@@ -99,6 +99,10 @@ fn run(market: &dyn Fn(u64) -> f64, voted: &dyn Fn(u64) -> f64) -> Result {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "year") {
+        year_report();
+        return;
+    }
     let p0 = 0.05;
     let drop90 = |h: u64, over: f64| p0 * (0.1f64.ln() * (h as f64 / over).min(1.0)).exp();
     let scenarios: Vec<(&str, Box<dyn Fn(u64) -> f64>, Box<dyn Fn(u64) -> f64>)> = vec![
@@ -130,5 +134,94 @@ fn main() {
             "{name}\n  paused {} days | early closes {} | holder shortfall ${:.0} | miner net ${:.0} (fees earned ${:.0}) | units left after expiry: {}\n",
             r.paused_days, r.early_closes, r.shortfall_usd, r.miner_net_usd, r.fees_usd, r.units_left
         );
+    }
+}
+
+// ---------- one-year test on the real engine ----------
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn normal(&mut self) -> f64 {
+        let (u, v) = (self.next().max(1e-12), self.next());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    }
+}
+
+/// $100 of kWh value minted every day for a year, one term each, no rollover.
+/// Returns (miner $ result per $100 backed daily, average user $ kept per $100 per term).
+pub fn year(seed: u64, total_move: f64) -> (f64, f64) {
+    let (kwh, sig, days) = (0.045, 0.05, 365u64);
+    let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+    let hours = days * 24;
+    let sh = sig / 24f64.sqrt();
+    let mu = (1.0 + total_move).ln() / hours as f64;
+    let mut p = 0.0221;
+    let mut hist = vec![];
+    let mut x = p;
+    for _ in 0..91 {
+        x *= (-(sig * sig) / 2.0 + sig * rng.normal()).exp();
+        hist.push(usd(x));
+    }
+    let mut e = Engine::new(usd(p), usd(kwh), hist);
+    e.fund("user", kas(1e13));
+    e.fund("miner", kas(1e13));
+    e.post_offer("miner", kas(1e13), units(1e13), 0).unwrap();
+    let u100 = units(100.0 / kwh);
+    let (mut miner_usd, mut user_sum, mut terms) = (0.0, 0.0, 0u32);
+    let mut open: std::collections::HashMap<u64, (Sompi, Ppm)> = Default::default();
+    let mut seen = 0;
+    for h in 0..hours {
+        p *= (mu - sh * sh / 2.0 + sh * rng.normal()).exp();
+        e.tick((h + 1) * HOUR, usd(p), usd(p));
+        if (h + 1) % 24 == 0 {
+            e.new_day(&reports(kwh));
+            let _ = e.mint("user", u100, false);
+        }
+        for ev in &e.events[seen..] {
+            match ev {
+                Event::Minted {
+                    vault, paid, fee, ..
+                } => {
+                    miner_usd += to_kas(apply_ppm(*fee, PPM - NODE_SHARE_PPM)) * p;
+                    open.insert(*vault, (*paid, *fee));
+                }
+                Event::Settled {
+                    vault,
+                    paid_holders,
+                    miner_back,
+                    ..
+                } => {
+                    if let Some((paid, fee)) = open.remove(vault) {
+                        // Miner: remainder back minus their lock, valued now (their own KAS move excluded).
+                        miner_usd += (to_kas(*miner_back) - to_kas(paid / 2)) * p;
+                        let fee_frac = fee as f64 / paid as f64;
+                        user_sum += to_kas(*paid_holders) * p / 100.0 * (1.0 - fee_frac) * 100.0;
+                        terms += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        seen = e.events.len();
+    }
+    assert_eq!(e.overdue_units(), 0);
+    (miner_usd, user_sum / terms.max(1) as f64)
+}
+
+pub fn year_report() {
+    println!("One year on the real engine: $100 of kWh value minted daily, one term each, KAS swings ~5%/day\n");
+    for (name, mv) in [("KAS falls 84%", -0.84), ("Flat year", 0.0)] {
+        let runs: Vec<(f64, f64)> = (0..40).map(|s| year(s + 1, mv)).collect();
+        let m = runs.iter().map(|r| r.0).sum::<f64>() / runs.len() as f64;
+        let u = runs.iter().map(|r| r.1).sum::<f64>() / runs.len() as f64;
+        let mut ms: Vec<f64> = runs.iter().map(|r| r.0).collect();
+        ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!("{name}: miner ${m:+.0} per year per $100 backed daily (bad luck ${:+.0}) | user keeps ${u:.2} per $100 per term", ms[runs.len() / 10]);
     }
 }
