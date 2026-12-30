@@ -263,3 +263,33 @@ fn flash_move_in_final_hour_barely_changes_payout() {
     assert!(to_kas(got) < 110.0, "got {}", to_kas(got));
     assert!(to_kas(got) >= 100.0);
 }
+
+#[test]
+fn rolling_holder_follows_rising_kwh_price() {
+    let mut e = setup(0.05, 0.05);
+    let a0 = e.balance("alice");
+    e.mint("alice", units(100.0), true).unwrap();
+    let after_mint = e.balance("alice");
+    // Tomorrow's published day-ahead price is 10% higher.
+    hold(&mut e, 23, 0.05);
+    e.new_day(&[NodeReport {
+        node: "n".into(),
+        hub_prices: vec![usd(0.055); 3],
+        proof_ok: true,
+    }]);
+    hold(&mut e, 1, 0.05);
+    // Same 100 units, now in a new term priced at $0.055/kWh.
+    assert_eq!(e.outstanding_units(), units(100.0));
+    let v = e.vaults.iter().find(|v| v.closed.is_none()).unwrap();
+    assert_eq!(v.kwh_price, usd(0.055));
+    // Settled at 110 KAS (100 kWh at $0.055), re-locked 110 KAS: only the new fee left her wallet.
+    let new_fee = after_mint - e.balance("alice");
+    assert!(new_fee < kas(1.0), "fee {}", to_kas(new_fee));
+    // If she stops rolling, she now gets 110 KAS of value back instead of 100.
+    let vid = v.id;
+    e.set_rollover(vid, "alice", false).unwrap();
+    let b = e.balance("alice");
+    hold(&mut e, 24, 0.05);
+    assert_eq!(e.balance("alice") - b, kas(110.0));
+    assert!(e.balance("alice") > a0 + kas(9.0));
+}
