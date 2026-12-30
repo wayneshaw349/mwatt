@@ -1,0 +1,54 @@
+# M-watt
+
+M-watt is a design for a **miner-backed, volatility-resistant energy token** on Kaspa.
+One M-watt tracks the value of one kilowatt-hour (kWh) of electricity for a single term of
+18 to 24 hours. When the term ends, the holder receives that value in KAS and the token is destroyed.
+
+This repository is an **open-source proposal and reference implementation**. It is not a product,
+is not deployed anywhere, and nobody operates it. There is no admin key, no upgrade key and no
+developer fee. M-watt is not a stablecoin, is not redeemable for dollars, and promises no return.
+
+## What is here
+
+| Crate | What it does |
+|---|---|
+| `mwatt-core` | The rules engine: prices, the fee formula, miner backing offers, mint, transfer with usage fee, early close, settlement, rollover and pauses. This is the executable specification Kaspa covenant scripts must match. |
+| `mwatt-pool` | The constant-product (x * y = k) KAS <-> M-watt trading pool math, with liquidity shares and slippage limits. |
+| `mwatt-sim` | Crash tests run on the real rules engine. |
+
+The full rules are in [SPEC.md](SPEC.md). The design paper explains the reasoning and simulation results.
+
+## Run it
+
+```
+cargo test            # rules and invariants
+cargo run --release -p mwatt-sim   # crash tests
+```
+
+The tests check, among other things, that:
+
+- every unit settles into KAS at the end of its term and none outlives it,
+- holders receive exactly one kWh of value in KAS per unit at the oracle price,
+- the early close fires at 110% backing and pays holders first,
+- below 100% backing, holders split the whole vault pro rata and the miner receives nothing,
+- usage fees route to the backing miner on every send,
+- rollover keeps the unit count, and a failed rollover turns the units into KAS,
+- pauses block new mints and lift after three clear days,
+- no KAS is ever created or lost.
+
+## Status
+
+This is a model, not on-chain code. Kaspa covenant support for some pieces (zkTLS proof checking,
+mining proofs, parts of the pool) does not exist yet; SPEC.md marks what a covenant must enforce.
+Use testnet only.
+
+## Legal notice
+
+This is a design proposal published for review. Payouts tied to commodity prices may be regulated
+(for example as swaps under U.S. commodity law), and rules differ by country. Anyone who builds,
+deploys or operates anything based on this code is responsible for obtaining legal advice first.
+The author does not operate, host or take any fee from M-watt.
+
+## License
+
+MIT

@@ -1,0 +1,127 @@
+# M-watt specification (v0.1)
+
+Wording: M-watt is a **volatility-resistant energy token**. It is never described as a stablecoin,
+pegged, dollar, savings, investment or yield product.
+
+Amounts are integers: KAS in sompi (1 KAS = 10^8), prices in nano-dollars, M-watt in micro-units
+(1 M-watt = 10^6). Rates are parts per million (ppm). The reference implementation is `mwatt-core`.
+
+## 1. Prices
+
+```
+KAS_per_unit = kWh_price / KAS_price
+```
+
+- **KAS price:** the miner-voted median oracle. It may move at most 25% per elapsed hour toward the
+  voted median (`KasOracle::update`).
+- **kWh price:** oracle nodes fetch the published day-ahead price for the term day at PJM West,
+  ERCOT North and CAISO SP15 and submit it with a zkTLS proof. Take each node's median across hubs,
+  then the median across nodes with valid proofs. Clamp to +/-20% of the previous day
+  (`aggregate_kwh`). The price is fixed at mint for the whole term.
+- Miners vote only the KAS price. Exchange prices are used only for the oracle pause. No price is
+  ever read from the M-watt pool.
+
+## 2. Backing offers
+
+A miner locks KAS in an offer covenant stating `max_units` and `min_fee_ppm`. Unused KAS can be
+withdrawn at any time. A mint uses the cheapest acceptable offer (lowest `min_fee_ppm`, then oldest)
+that has enough KAS and capacity. At settlement, the miner's remainder returns to the same offer.
+
+## 3. Mint
+
+```
+user_lock  = KAS_per_unit(mint) x units
+miner_lock = user_lock / 2
+fee_kas    = user_lock x fee_ppm
+vault_KAS  = user_lock + miner_lock            (1.5x)
+ends_at    = now + term_hours
+```
+
+The holder pays `user_lock + fee_kas`. The fee is computed and shown before the holder confirms and
+is locked for the term. Of `fee_kas`, 8% goes to the node pool and the rest to the backing miner.
+Minting is refused while paused or when no offer can back the units.
+
+## 4. Fee
+
+```
+vol_ratio = vol_7d / vol_90d
+window    = clamp(round(60 / vol_ratio^2), 14, 60) days
+term      = clamp(round(24 / vol_ratio), 18, 24) hours
+trend     = max(0, -mean(daily KAS % change, last window days))
+util      = used / (used + offered)
+fee_term  = max(0.005%, 0.05% + 1.0 x trend + 0.05% x min(util, 0.8) + 2.0% x max(0, util - 0.8))
+```
+
+Usage fee: every on-chain send pays 0.01% of the sent units' value, in KAS, to the backing miner.
+
+## 5. Early close
+
+```
+backing = vault_KAS x KAS_price_oracle / (units x kWh_price_term)
+```
+
+If `backing <= 110%` the vault settles immediately at the oracle price. Exchange prices never
+trigger a close.
+
+## 6. Settlement
+
+At `ends_at` (or early close):
+
+```
+owed      = units x kWh_price / KAS_price_oracle   (per holder)
+paid      = min(vault_KAS, sum(owed))              (holders pro rata)
+miner_get = vault_KAS - paid
+```
+
+All units of the vault are destroyed. No unit may remain after `ends_at`. If `paid < sum(owed)`
+the holders split the whole vault and the miner receives nothing. Nobody tops up the vault and no
+outside party covers a shortfall.
+
+## 7. Rollover
+
+Holders who opted in start a new term in the same step with the same unit count. Rolling holders
+settle at the newest published day-ahead kWh price. If the new term cannot open (paused, or no
+backing), those holders keep their settlement in KAS.
+
+## 8. Pauses
+
+Checked once a day:
+
+- volatility pause: mean absolute daily KAS move over 7 days > 10%,
+- oracle pause: |oracle - exchange| / exchange > 5%.
+
+While paused, no new terms open; running terms finish normally. Minting restarts after 3 clear
+days in a row.
+
+## 9. Node rewards
+
+Each day the node pool is split equally among nodes whose proven price is within +/-2% of the
+median. Nodes with no proof or an outlier price receive nothing that day.
+
+## 10. Pool
+
+Constant product with a 0.3% fee kept in the pool:
+
+```
+amount_out = y x (dx x (1 - fee)) / (x + dx x (1 - fee))
+```
+
+Every swap carries a minimum-received limit. Liquidity shares redeem pro rata. Pool-held M-watt is
+minted across the day so a slice expires each hour; expiring units are rolled over from trading
+fees, or settle into KAS inside the pool if no miner backs them. There is no front-end: access is
+through a locally signing command-line tool and this specification.
+
+## 11. Invariants (tested)
+
+1. No KAS is created or destroyed: wallets + offers + vaults + node pool is constant.
+2. No unit outlives its term.
+3. Holders are paid before the miner.
+4. The fee a holder pays is the fee shown at mint.
+
+## 12. Open items
+
+- **Settlement during a wick:** if a term ends during the hour a flash move reaches the
+  rate-limited oracle, that settlement uses the moved price. Candidate fix: settle at a short
+  time-weighted average of the oracle (for example 4 hours).
+- Covenant scripts, zkTLS proof checking and mining proofs depend on Kaspa features not yet available.
+- The command-line tool will be added once testnet covenant support allows real transactions.
