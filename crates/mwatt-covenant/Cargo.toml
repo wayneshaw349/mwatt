@@ -3,6 +3,7 @@ name = "mwatt-covenant"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "M-watt vault covenant as Kaspa script (KIP-17), tested against rusty-kaspa's script engine"
 
 [dependencies]

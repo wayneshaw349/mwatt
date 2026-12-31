@@ -3,6 +3,7 @@ name = "mwatt-zk"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Groth16 (BN254) proof of the M-watt kWh price aggregation, verifiable on Kaspa with OP_ZKPRECOMPILE (KIP-16)"
 
 [dependencies]

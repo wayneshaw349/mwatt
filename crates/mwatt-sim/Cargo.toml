@@ -3,6 +3,7 @@ name = "mwatt-sim"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 mwatt-core = { path = "../mwatt-core" }
