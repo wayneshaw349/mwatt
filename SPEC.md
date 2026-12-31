@@ -125,7 +125,19 @@ checked against its own key, so one oracle cannot fill several slots.
 - Transaction lock time >= `D` (`OP_CHECKLOCKTIMEVERIFY`).
 - At least `threshold` oracle signatures valid (`OP_CHECKSIGFROMSTACK`, one per key).
 - `owed = (P / 1000) x value_micro_usd / 1000`.
-- Path 1 (expiry): `D == ENDS_AT`. Path 0 (early close): `D >= OPENED_AT`, `lock_time - D <= FRESHNESS_WINDOW` (so an old dip cannot be replayed after a recovery), and `vault x 100 <= owed x 110`.
+- Path 1 (expiry): `D == ENDS_AT`. Path 0 (early close): `P` and `D` must equal the
+  current **price beacon**'s (input 1, covenant id fixed in the vault, spent and recreated in the
+  same transaction), `D >= OPENED_AT`, and `vault x 100 <= owed x 110`. A lock-time window alone
+  cannot stop replays (Kaspa lock time is only a lower bound); the beacon can, because once the
+  oracles post a newer price the UTXO holding the old one no longer exists.
+
+### Price beacon (`mwatt-covenant::beacon`)
+
+One UTXO, redeem script `<P> <D> BODY`, its own covenant id. **Use** (anyone): output `k`
+recreates it exactly (same script, covenant id, at least the same KAS). **Update**: `threshold`
+oracle signatures over `blake2b(P'8 || D'8)` with `D' > D`; output 0 is the beacon with the new
+header. Exactly one beacon input and one beacon output in either path, so it cannot be split.
+Oracles post about once a minute; if they stop, early closes use the last posted price.
 - Output 0: holder's script, amount >= `min(owed, vault)`.
 - Output 1: miner's script, amount >= `vault - paid - FEE_MAX` (skipped if that is not positive).
 

@@ -31,7 +31,7 @@ fn params() -> VaultParams {
         ends_at: 87_400,
         holder_spk: spk(0xAA),
         miner_spk: spk(0xBB),
-        freshness_window: 600,
+        beacon_id: [9u8; 32],
         fee_max: 10_000,
         oracle_keys: oracles()
             .iter()

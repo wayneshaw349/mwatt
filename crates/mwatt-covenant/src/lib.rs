@@ -5,9 +5,11 @@
 //!
 //! * **Settlement at term end** (path 1): allowed only with an oracle price signed for exactly the
 //!   term's end (`D == ENDS_AT`), and only in a transaction whose lock time has reached `D`.
-//! * **Early close** (path 0): allowed with a fresh signed oracle price (dated within
-//!   `freshness_window` of the transaction) from after the vault opened that shows backing at or
-//!   below 110%. An old dip cannot be replayed after the market recovers.
+//! * **Early close** (path 0): allowed with the current price from the on-chain price beacon
+//!   (input 1, spent and recreated in the same transaction; see `beacon`), from after the vault
+//!   opened, that shows backing at or below 110%. An old dip cannot be replayed after the market
+//!   recovers, because the beacon holding it has been replaced. (The signature script pushes P,
+//!   D and empty signature slots; P and D must equal the beacon's.)
 //! * **Holders first:** output 0 must pay the holder at least `min(owed, vault)`, where
 //!   `owed = units x kWh price / KAS price` in KAS.
 //! * **Miner remainder:** output 1 must pay the miner at least `vault - paid - FEE_MAX`
@@ -25,6 +27,7 @@
 //! **Network fee:** taken from the miner remainder (up to `FEE_MAX`). When the vault is below 100%
 //! the submitter adds another input to pay the fee.
 
+pub mod beacon;
 pub mod multi;
 pub mod pool;
 pub mod token;
@@ -53,9 +56,9 @@ pub struct VaultParams {
     pub holder_spk: ScriptPublicKey,
     /// Where the miner's remainder goes.
     pub miner_spk: ScriptPublicKey,
-    /// Early close only: the transaction's lock time may be at most this many DAA scores after
-    /// the price's `D`, so an old dip cannot be replayed after the market recovers.
-    pub freshness_window: i64,
+    /// Covenant id of the price beacon (see `beacon`). An early close must spend the current
+    /// beacon and use its price, so an old dip cannot be replayed after the market recovers.
+    pub beacon_id: [u8; 32],
     /// Largest network fee the miner remainder may cover, in sompi.
     pub fee_max: i64,
     /// Oracle keys (x-only Schnorr public keys) and how many must sign (e.g. 3 of 5).
@@ -152,12 +155,14 @@ pub fn vault_script(p: &VaultParams) -> Vec<u8> {
         b.add_op(OpTxInputIndex)?
             .add_i64(0)?
             .add_op(OpNumEqualVerify)?;
-        // Save the path selector.
-        b.add_op(OpToAltStack)?;
+        // Save the path selector (keep a copy for the price source).
+        b.add_op(OpDup)?.add_op(OpToAltStack)?;
         // Transaction lock time must have reached D (no prices from the future).
-        b.add_i64(n)?
+        b.add_i64(n + 1)?
             .add_op(OpPick)?
             .add_op(OpCheckLockTimeVerify)?;
+        b.add_op(OpIf)?;
+        // Expiry: oracle signatures (a price for exactly ENDS_AT is harmless to replay).
         // H = blake2b(P8 || D8)
         b.add_i64(n + 1)?
             .add_op(OpPick)?
@@ -170,6 +175,40 @@ pub fn vault_script(p: &VaultParams) -> Vec<u8> {
         b.add_op(OpCat)?.add_op(OpBlake2b)?;
         // At least `threshold` of the oracle keys signed H; then drop H and the signatures.
         oracle_threshold_check(&mut b, &p.oracle_keys, p.oracle_threshold)?;
+        b.add_op(OpElse)?;
+        // Early close: P and D must be the current beacon's (input 1), which this transaction
+        // spends, so the price is the latest one the oracles posted.
+        let bl = crate::beacon::beacon_len(&p.oracle_keys, p.oracle_threshold) as i64;
+        b.add_i64(1)?
+            .add_op(OpInputCovenantId)?
+            .add_data(&p.beacon_id)?
+            .add_op(OpEqualVerify)?;
+        b.add_i64(1)?
+            .add_op(OpTxInputScriptSigLen)?
+            .add_i64(bl)?
+            .add_op(OpSub)?;
+        b.add_i64(1)?
+            .add_op(OpOver)?
+            .add_i64(1)?
+            .add_op(OpAdd)?
+            .add_i64(2)?
+            .add_op(OpPick)?
+            .add_i64(9)?
+            .add_op(OpAdd)?;
+        b.add_op(OpTxInputScriptSigSubstr)?.add_op(OpBin2Num)?;
+        b.add_i64(n + 3)?.add_op(OpPick)?.add_op(OpNumEqualVerify)?;
+        b.add_i64(1)?
+            .add_op(OpOver)?
+            .add_i64(10)?
+            .add_op(OpAdd)?
+            .add_i64(2)?
+            .add_op(OpPick)?
+            .add_i64(18)?
+            .add_op(OpAdd)?;
+        b.add_op(OpTxInputScriptSigSubstr)?.add_op(OpBin2Num)?;
+        b.add_i64(n + 2)?.add_op(OpPick)?.add_op(OpNumEqualVerify)?;
+        b.add_op(OpDrop)?;
+        b.add_op(OpEndIf)?;
         drop_n(&mut b, n)?;
         // Stack: P D  ->  D owed
         b.add_op(OpSwap)?;
@@ -194,14 +233,6 @@ pub fn vault_script(p: &VaultParams) -> Vec<u8> {
             .add_op(OpPick)?
             .add_i64(p.opened_at)?
             .add_op(OpGreaterThanOrEqual)?
-            .add_op(OpVerify)?;
-        //   ...and fresh: lock_time - D <= freshness_window, so an old dip cannot be replayed.
-        b.add_op(OpTxLockTime)?
-            .add_i64(3)?
-            .add_op(OpPick)?
-            .add_op(OpSub)?;
-        b.add_i64(p.freshness_window)?
-            .add_op(OpLessThanOrEqual)?
             .add_op(OpVerify)?;
         b.add_op(Op2Dup)?
             .add_i64(100)?

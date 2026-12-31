@@ -1,16 +1,21 @@
 //! The vault covenant run through rusty-kaspa's own script engine (kaspa-txscript 2.3.0).
 
 use kaspa_consensus_core::hashing::sighash::SigHashReusedValuesUnsync;
+use kaspa_consensus_core::tx::CovenantBinding;
 use kaspa_consensus_core::tx::{
     PopulatedTransaction, ScriptPublicKey, Transaction, TransactionInput, TransactionOutpoint,
     TransactionOutput, UtxoEntry,
 };
+use kaspa_hashes::Hash;
 use kaspa_txscript::caches::Cache;
-use kaspa_txscript::{EngineCtx, TxScriptEngine};
+use kaspa_txscript::covenants::CovenantsContext;
+use kaspa_txscript::{pay_to_script_hash_signature_script, EngineCtx, TxScriptEngine};
+use mwatt_covenant::beacon::*;
 use mwatt_covenant::*;
 use secp256k1::{Keypair, Message, Secp256k1, SecretKey};
 
 const SOMPI: i64 = 100_000_000;
+const BEACON_ID: [u8; 32] = [9u8; 32];
 
 struct World {
     oracles: [Keypair; 2],
@@ -46,7 +51,7 @@ fn world() -> World {
         ends_at: 87_400, // one day of DAA score later (10 per second)
         holder_spk: spk(0xAA),
         miner_spk: spk(0xBB),
-        freshness_window: 600, // about one minute at 10 blocks per second
+        beacon_id: BEACON_ID,
         fee_max: 10_000,
         oracle_keys: vec![
             oracles[0].x_only_public_key().0.serialize(),
@@ -67,7 +72,8 @@ fn sign(kp: &Keypair, p: i64, d: i64) -> [u8; 64] {
     secp.sign_schnorr_no_aux_rand(&msg, kp).serialize()
 }
 
-/// Build and run a settlement. `outputs` = (spk, amount).
+/// Build and run a settlement. `outputs` = (spk, amount). Early closes spend a beacon holding
+/// the same (p, d) unless `settle_b` is given a different one.
 fn settle(
     w: &World,
     p: i64,
@@ -77,40 +83,98 @@ fn settle(
     outputs: Vec<(ScriptPublicKey, u64)>,
     sigs: Option<[[u8; 64]; 2]>,
 ) -> Result<(), String> {
-    let [sa, sb] = sigs.unwrap_or([sign(&w.oracles[0], p, d), sign(&w.oracles[1], p, d)]);
-    let sig_script = settle_signature_script(&w.params, p, d, &[Some(sa), Some(sb)], path);
-    let input = TransactionInput::new(
+    settle_b(w, p, d, path, lock_time, outputs, sigs, (p, d, BEACON_ID))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_b(
+    w: &World,
+    p: i64,
+    d: i64,
+    path: i64,
+    lock_time: u64,
+    outputs: Vec<(ScriptPublicKey, u64)>,
+    sigs: Option<[[u8; 64]; 2]>,
+    beacon: (i64, i64, [u8; 32]),
+) -> Result<(), String> {
+    let slots = if path == PATH_EXPIRY {
+        let [sa, sb] = sigs.unwrap_or([sign(&w.oracles[0], p, d), sign(&w.oracles[1], p, d)]);
+        vec![Some(sa), Some(sb)]
+    } else {
+        vec![None, None]
+    };
+    let sig_script = settle_signature_script(&w.params, p, d, &slots, path);
+    let mut inputs = vec![TransactionInput::new(
         TransactionOutpoint::new(Default::default(), 0),
         sig_script,
         0,
         4,
-    );
-    let outs = outputs
+    )];
+    let mut utxos = vec![UtxoEntry::new(
+        w.vault_amount,
+        vault_spk(&w.params),
+        0,
+        false,
+        None,
+    )];
+    let mut outs: Vec<TransactionOutput> = outputs
         .into_iter()
         .map(|(s, v)| TransactionOutput::new(v, s))
         .collect();
+    if path == PATH_EARLY_CLOSE {
+        let (bp, bd, bid) = beacon;
+        let keys = &w.params.oracle_keys;
+        let k = outs.len().max(2) as i64;
+        while (outs.len() as i64) < k {
+            outs.push(TransactionOutput::new(0, spk(0xEE)));
+        }
+        inputs.push(TransactionInput::new(
+            TransactionOutpoint::new(Default::default(), 1),
+            pay_to_script_hash_signature_script(beacon_redeem(keys, 2, bp, bd), use_pushes(k))
+                .unwrap(),
+            0,
+            4,
+        ));
+        utxos.push(UtxoEntry::new(
+            1_000,
+            beacon_spk(keys, 2, bp, bd),
+            0,
+            false,
+            Some(Hash::from_bytes(bid)),
+        ));
+        let mut o = TransactionOutput::new(1_000, beacon_spk(keys, 2, bp, bd));
+        o.covenant = Some(CovenantBinding::new(1, Hash::from_bytes(bid)));
+        outs.push(o);
+    }
     let tx = Transaction::new(
         1,
-        vec![input.clone()],
+        inputs.clone(),
         outs,
         lock_time,
         Default::default(),
         0,
         vec![],
     );
-    let utxo = UtxoEntry::new(w.vault_amount, vault_spk(&w.params), 0, false, None);
-    let ptx = PopulatedTransaction::new(&tx, vec![utxo.clone()]);
-    let cache = Cache::new(100);
-    let reused = SigHashReusedValuesUnsync::new();
-    let mut vm = TxScriptEngine::from_transaction_input(
-        &ptx,
-        &input,
-        0,
-        &utxo,
-        EngineCtx::new(&cache).with_reused(&reused),
-        Default::default(),
-    );
-    vm.execute().map_err(|e| e.to_string())
+    let ptx = PopulatedTransaction::new(&tx, utxos.clone());
+    let cov = CovenantsContext::from_tx(&ptx).map_err(|e| e.to_string())?;
+    for i in 0..inputs.len() {
+        let cache = Cache::new(100);
+        let reused = SigHashReusedValuesUnsync::new();
+        let ctx = EngineCtx::new(&cache)
+            .with_reused(&reused)
+            .with_covenants_ctx(&cov);
+        TxScriptEngine::from_transaction_input(
+            &ptx,
+            &inputs[i],
+            i,
+            &utxos[i],
+            ctx,
+            Default::default(),
+        )
+        .execute()
+        .map_err(|e| format!("input {i}: {e}"))?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -338,7 +402,7 @@ fn old_dip_cannot_be_replayed_after_recovery() {
         (w.params.holder_spk.clone(), owed),
         (w.params.miner_spk.clone(), rest),
     ];
-    // Within one minute of the price: allowed.
+    // While the beacon holds the dip: allowed, whatever the lock time.
     assert_eq!(
         settle(
             &w,
@@ -351,16 +415,30 @@ fn old_dip_cannot_be_replayed_after_recovery() {
         ),
         Ok(())
     );
-    // Hours later, after KAS recovered, the same signed dip is refused.
-    assert!(settle(
+    // After the oracles post the recovery (beacon now $0.0228 at DAA 66,000), the old dip is
+    // refused even with an old lock time.
+    let recovered = (price(0.0228), 66_000, BEACON_ID);
+    assert!(settle_b(
         &w,
         p,
         d,
         PATH_EARLY_CLOSE,
-        (d + 601) as u64,
+        (d + 600) as u64,
         outs.clone(),
-        None
+        None,
+        recovered
     )
     .is_err());
-    assert!(settle(&w, p, d, PATH_EARLY_CLOSE, (d + 36_000) as u64, outs, None).is_err());
+    // A look-alike beacon with a different covenant id is refused.
+    assert!(settle_b(
+        &w,
+        p,
+        d,
+        PATH_EARLY_CLOSE,
+        (d + 600) as u64,
+        outs,
+        None,
+        (p, d, [8u8; 32])
+    )
+    .is_err());
 }
