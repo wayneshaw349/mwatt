@@ -78,3 +78,9 @@ may use `budget x 10,000` script units plus 9,999 free. A signature check costs 
 units and everything else in these covenants under 10,000, so inputs declare
 `2 + 10 x signatures` (`mwatt_covenant::exec::budget`). The whole test suite runs every covenant
 under exactly that limit (`MWATT_UNLIMITED=1 MWATT_UNITS=1 cargo test` prints what each used).
+
+**Small outputs are expensive (KIP-9).** Storage mass grows as 1/(output value): a 1,000-sompi
+output weighs about 4 billion mass (the limit per transaction is 100,000). So every M-watt token
+UTXO carries 2 KAS of dust (`mint::TOKEN_DUST`), refunded when it is spent or burned, and the pool
+refuses to let its own M-watt UTXO's dust shrink. `mwatt-net` pays fees from the computed mass
+(1 sompi per gram + 10%) and refuses any transaction over the limit before sending it.

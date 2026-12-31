@@ -109,6 +109,12 @@ fn pool_rest(t: &[u8; 32], token_len: usize, own_len: i64) -> Vec<u8> {
         b.add_op(OpTxInputIndex)?
             .add_i64(0)?
             .add_op(OpNumEqualVerify)?;
+        // The pool's M-watt UTXO keeps at least its KAS (dust), so no one can skim it.
+        b.add_i64(1)?
+            .add_op(OpTxInputAmount)?
+            .add_i64(0)?
+            .add_op(OpTxOutputAmount)?;
+        b.add_op(OpLessThanOrEqual)?.add_op(OpVerify)?;
         let own = |b: &mut ScriptBuilder| -> R {
             b.add_i64(0)?.add_op(OpInputCovenantId)?;
             Ok(())

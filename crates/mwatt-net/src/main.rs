@@ -122,6 +122,56 @@ pub fn build_send(
     utxos: &[(TransactionOutpoint, UtxoEntry)],
     to: &Address,
     amount: u64,
+    min_fee: u64,
+) -> Result<Transaction, String> {
+    // Build once to weigh it, then again paying max(min_fee, its mass x 1 sompi + 10%).
+    let probe = build_send_with_fee(k, utxos, to, amount, min_fee)?;
+    let entries = entries_for(&probe, utxos);
+    let fee = min_fee.max(required_fee(&probe, &entries)?);
+    build_send_with_fee(k, utxos, to, amount, fee)
+}
+
+fn entries_for(tx: &Transaction, utxos: &[(TransactionOutpoint, UtxoEntry)]) -> Vec<UtxoEntry> {
+    tx.inputs
+        .iter()
+        .map(|i| {
+            utxos
+                .iter()
+                .find(|u| u.0 == i.previous_outpoint)
+                .unwrap()
+                .1
+                .clone()
+        })
+        .collect()
+}
+
+/// Fee for a transaction at the minimum rate (1 sompi per gram of its heaviest mass), plus 10%.
+/// Refuses transactions over the 100,000 standard mass limit (e.g. outputs too small, KIP-9).
+pub fn required_fee(tx: &Transaction, entries: &[UtxoEntry]) -> Result<u64, String> {
+    use kaspa_consensus_core::{
+        config::params::TESTNET_PARAMS, mass::MassCalculator, tx::PopulatedTransaction,
+    };
+    let mc = MassCalculator::new_with_consensus_params(&TESTNET_PARAMS);
+    let nc = mc.calc_non_contextual_masses(tx);
+    let ptx = PopulatedTransaction::new(tx, entries.to_vec());
+    let storage = mc
+        .calc_contextual_masses(&ptx)
+        .ok_or("mass cannot be computed (an output is zero?)")?
+        .storage_mass;
+    let mass = nc.compute_mass.max(nc.transient_mass).max(storage);
+    if mass > 100_000 {
+        return Err(format!(
+            "transaction too heavy ({mass} mass > 100,000): an output is too small (Kaspa KIP-9)"
+        ));
+    }
+    Ok(mass + mass / 10)
+}
+
+fn build_send_with_fee(
+    k: &Keypair,
+    utxos: &[(TransactionOutpoint, UtxoEntry)],
+    to: &Address,
+    amount: u64,
     fee: u64,
 ) -> Result<Transaction, String> {
     let me = address_of(k);
@@ -336,9 +386,10 @@ mod tests {
             ),
         ];
         let to = Address::new(Prefix::Testnet, Version::PubKey, &[9u8; 32]);
-        let tx = build_send(&k, &utxos, &to, 4 * SOMPI, 20_000).unwrap();
+        let tx = build_send(&k, &utxos, &to, 4 * SOMPI, 0).unwrap();
         assert_eq!(tx.outputs[0].value, 4 * SOMPI);
-        assert_eq!(tx.outputs[1].value, SOMPI - 20_000);
+        let fee = 5 * SOMPI - tx.outputs.iter().map(|o| o.value).sum::<u64>();
+        assert!(fee > 1_000 && fee < 100_000, "fee {fee}");
         let entries: Vec<UtxoEntry> = utxos.iter().map(|u| u.1.clone()).collect();
         let ptx = PopulatedTransaction::new(&tx, entries.clone());
         for i in 0..tx.inputs.len() {
@@ -370,5 +421,28 @@ mod tests {
         )];
         let to = Address::new(Prefix::Testnet, Version::PubKey, &[9u8; 32]);
         assert!(build_send(&k, &utxos, &to, SOMPI, 20_000).is_err());
+    }
+}
+
+#[cfg(test)]
+mod mass_tests {
+    use super::*;
+    use kaspa_hashes::Hash;
+
+    /// Sending a tiny amount is refused locally (KIP-9 storage mass), before reaching the node.
+    #[test]
+    fn dust_sends_are_refused() {
+        let k = Keypair::from_secret_key(
+            &Secp256k1::new(),
+            &SecretKey::from_slice(&[7u8; 32]).unwrap(),
+        );
+        let me = pay_to_address_script(&address_of(&k));
+        let utxos = vec![(
+            TransactionOutpoint::new(Hash::from_bytes([1; 32]), 0),
+            UtxoEntry::new(10 * SOMPI, me, 10, false, None),
+        )];
+        let to = Address::new(Prefix::Testnet, Version::PubKey, &[9u8; 32]);
+        assert!(build_send(&k, &utxos, &to, 1_000, 0).is_err());
+        assert!(build_send(&k, &utxos, &to, 2 * SOMPI, 0).is_ok());
     }
 }

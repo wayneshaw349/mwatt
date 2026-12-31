@@ -34,8 +34,10 @@ pub struct Allocation {
     pub kind: i64,
 }
 
-/// Token output value (dust carried by each token UTXO).
-pub const TOKEN_DUST: u64 = 1_000;
+/// KAS carried by each token UTXO (refunded when it is spent or burned). Kaspa's storage-mass
+/// rule (KIP-9) makes small outputs very heavy: a 1,000-sompi output weighs about 4 billion mass,
+/// far over the 100,000 per-transaction limit, while 2 KAS keeps a transfer near 16,000.
+pub const TOKEN_DUST: u64 = 200_000_000;
 
 /// Build the mint transaction: `inputs[0]` (the miner's funding) authorizes both genesis groups.
 /// Returns the transaction (covenant bindings set) and the token id `T`.

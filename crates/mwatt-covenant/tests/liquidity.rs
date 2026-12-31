@@ -143,6 +143,16 @@ fn plain_in(amount: i64) -> In {
 
 /// Add `dx` KAS and `dy` M-watt; claim `m` shares for `owner` (receipt at output 1).
 fn add(dx: i64, dy: i64, m: i64, receipt_override: Option<ScriptPublicKey>) -> Result<(), String> {
+    add_d(dx, dy, m, receipt_override, 500)
+}
+
+fn add_d(
+    dx: i64,
+    dy: i64,
+    m: i64,
+    receipt_override: Option<ScriptPublicKey>,
+    pool_tok_out: u64,
+) -> Result<(), String> {
     let lp = key(3);
     let owner = xonly(&lp);
     let tl = redeem_len();
@@ -163,7 +173,7 @@ fn add(dx: i64, dy: i64, m: i64, receipt_override: Option<ScriptPublicKey>) -> R
     };
     let outputs = vec![
         bind(
-            TransactionOutput::new(500, token_spk(&P_ID, y2, KIND_COVENANT)),
+            TransactionOutput::new(pool_tok_out, token_spk(&P_ID, y2, KIND_COVENANT)),
             1,
             T_ID,
         ),
@@ -285,4 +295,12 @@ fn share_count_must_drop_by_the_receipt() {
     let (dx, dy) = withdraw_for(X, Y, O, b);
     // Pool continues claiming the shares were never burned.
     assert!(remove(b, dx, dy, key(3), O).is_err());
+}
+
+#[test]
+fn pool_token_dust_cannot_be_skimmed() {
+    let (dx, dy) = (100 * KAS, 45_000);
+    // The pool's M-watt UTXO held 500 sompi; giving it back only 400 is refused.
+    assert!(add_d(dx, dy, 100_000, None, 400).is_err());
+    assert_eq!(add_d(dx, dy, 100_000, None, 500), Ok(()));
 }
