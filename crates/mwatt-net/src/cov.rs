@@ -375,10 +375,15 @@ pub fn plan_vault(
     mwatt: f64,
     full_fee_kwh: f64,
     term_daa: i64,
+    term_fee_pct: f64,
 ) -> VaultPlan {
     let units = (mwatt * 1000.0).round() as i64; // thousandths of an M-watt
     let user_kas = mwatt * kwh_usd / kas_usd; // KAS value of the kWh
-    let vault_kas = (user_kas * 1.5 * 1e8).round() as u64; // holder 1.0x + miner 0.5x
+                                              // Term fee paid by the holder: 92% stays in the vault (the miner gets it with the
+                                              // remainder), 8% goes to the oracle nodes' fee box.
+    let term_fee = (user_kas * term_fee_pct / 100.0 * 1e8).round() as i64;
+    let miner_part = (term_fee - mwatt_covenant::nodebox::node_share(term_fee)) as u64;
+    let vault_kas = (user_kas * 1.5 * 1e8).round() as u64 + miner_part; // holder 1.0x + miner 0.5x
     let terms = MultiVaultTerms {
         kwh_micro_usd: (kwh_usd * 1e6).round() as i64,
         ends_at: d + term_daa,
@@ -388,6 +393,7 @@ pub fn plan_vault(
         oracle_threshold: ORACLE_THRESHOLD,
         opened_at: d,
         beacon_id,
+        term_fee,
     };
     let fee = mwatt_core::fee::transfer_fee_sompi(full_fee_kwh, kwh_usd, kas_usd);
     VaultPlan {
@@ -399,6 +405,52 @@ pub fn plan_vault(
         units,
         vault_kas,
     }
+}
+
+/// Create the oracle nodes' fee box (any UTXO at its address works): `FEEBOX_START` KAS.
+pub fn build_nodebox_create(
+    k: &Keypair,
+    utxos: &[Utxo],
+    oracle_keys: &[[u8; 32]],
+) -> Result<(Transaction, Vec<UtxoEntry>), String> {
+    let me = pay_to_address_script(&address_of(k));
+    let spk = mwatt_covenant::nodebox::nodebox_spk(oracle_keys, ORACLE_THRESHOLD);
+    with_fee(|fee| {
+        let (picked, total) = pick(utxos, FEEBOX_START + fee)?;
+        let inputs: Vec<TransactionInput> = picked
+            .iter()
+            .map(|(op, _)| {
+                TransactionInput::new_with_compute_budget(
+                    *op,
+                    vec![],
+                    0,
+                    exec::budget(&p2pk_placeholder()),
+                )
+            })
+            .collect();
+        let mut outputs = vec![TransactionOutput::new(FEEBOX_START, spk.clone())];
+        if total > FEEBOX_START + fee {
+            outputs.push(TransactionOutput::new(
+                total - FEEBOX_START - fee,
+                me.clone(),
+            ));
+        }
+        let tx = Transaction::new(
+            TX_VERSION_TOCCATA,
+            inputs,
+            outputs,
+            0,
+            SUBNETWORK_ID_NATIVE,
+            0,
+            vec![],
+        );
+        let entries: Vec<UtxoEntry> = picked.iter().map(|u| u.1.clone()).collect();
+        let mut mtx = MutableTransaction::with_entries(tx, entries.clone());
+        let idx: Vec<usize> = (0..picked.len()).collect();
+        sign_p2pk(&mut mtx, k, &idx);
+        mtx.tx.finalize();
+        Ok((mtx.tx, entries))
+    })
 }
 
 /// Create a fee box for `k` (the miner): a plain P2SH output at the fee box address.
@@ -454,7 +506,17 @@ pub fn build_vault_mint(
     k: &Keypair,
     utxos: &[Utxo],
     plan: &VaultPlan,
+    node_box: &Utxo,
 ) -> Result<(Transaction, Vec<UtxoEntry>, [u8; 32]), String> {
+    let nb_sig = pay_to_script_hash_signature_script(
+        mwatt_covenant::nodebox::nodebox_redeem(
+            &plan.terms.oracle_keys,
+            plan.terms.oracle_threshold,
+        ),
+        mwatt_covenant::nodebox::deposit_pushes(),
+    )
+    .unwrap();
+    let node_part = mwatt_covenant::nodebox::node_share(plan.terms.term_fee) as u64;
     let me = pay_to_address_script(&address_of(k));
     let alloc = [Allocation {
         owner: xonly(k),
@@ -463,7 +525,7 @@ pub fn build_vault_mint(
     }];
     let mut token_id = [0u8; 32];
     let (tx, entries) = with_fee(|fee| {
-        let need = plan.vault_kas + TOKEN_DUST + fee;
+        let need = plan.vault_kas + TOKEN_DUST + node_part + fee;
         let (picked, total) = pick(utxos, need)?;
         let inputs: Vec<TransactionInput> = picked
             .iter()
@@ -488,9 +550,19 @@ pub fn build_vault_mint(
             &alloc,
             &plan.token_terms,
             change,
+            Some(mwatt_covenant::mint::NodeBoxDeposit {
+                input: TransactionInput::new_with_compute_budget(
+                    node_box.0,
+                    nb_sig.clone(),
+                    0,
+                    exec::budget(&nb_sig),
+                ),
+                amount: node_box.1.amount,
+            }),
         );
         token_id = t;
-        let entries: Vec<UtxoEntry> = picked.iter().map(|u| u.1.clone()).collect();
+        let mut entries: Vec<UtxoEntry> = picked.iter().map(|u| u.1.clone()).collect();
+        entries.push(node_box.1.clone());
         let mut mtx = MutableTransaction::with_entries(tx, entries.clone());
         let idx: Vec<usize> = (0..picked.len()).collect();
         sign_p2pk(&mut mtx, k, &idx);
@@ -498,7 +570,7 @@ pub fn build_vault_mint(
         Ok((mtx.tx, entries))
     })?;
     let redeem = token_redeem_with(&xonly(k), plan.units, KIND_KEY, &plan.token_terms);
-    let proof = verify_mint(&tx, &plan.terms, &[redeem])?;
+    let proof = verify_mint(&tx, &plan.terms, &[redeem], Some(node_box.1.amount))?;
     if proof.total_units != plan.units {
         return Err("supply proof does not match the plan".into());
     }
@@ -1171,6 +1243,19 @@ mod lifecycle_tests {
         Ok(())
     }
 
+    fn node_box_for(oracles: &[[u8; 32]]) -> Utxo {
+        (
+            TransactionOutpoint::new(Hash::from_bytes([6; 32]), 0),
+            UtxoEntry::new(
+                FEEBOX_START,
+                mwatt_covenant::nodebox::nodebox_spk(oracles, ORACLE_THRESHOLD),
+                5,
+                false,
+                None,
+            ),
+        )
+    }
+
     #[test]
     fn fee_box_then_mint_then_transfer() {
         let me = key(7);
@@ -1200,11 +1285,15 @@ mod lifecycle_tests {
 
         // 2. Mint 100 M-watt at $0.045/kWh, KAS $0.025: vault 270 KAS (1.5x of 180), token to me.
         let plan = plan_vault(
-            &me, &oracles, [9; 32], 1_000, 0.045, 0.025, 100.0, 1.232, TERM_DAA,
+            &me, &oracles, [9; 32], 1_000, 0.045, 0.025, 100.0, 1.232, TERM_DAA, 0.3,
         );
-        assert_eq!(plan.vault_kas, 270 * KAS);
-        let (t2, e2, tid) = build_vault_mint(&me, &[coin(2, 400)], &plan).unwrap();
+        // 270 KAS of backing + 92% of the 0.54 KAS term fee; the nodes' 8% goes to their box.
+        assert_eq!(plan.terms.term_fee, 54_000_000);
+        assert_eq!(plan.vault_kas, 270 * KAS + 49_680_000);
+        let node_box = node_box_for(&oracles);
+        let (t2, e2, tid) = build_vault_mint(&me, &[coin(2, 400)], &plan, &node_box).unwrap();
         assert_eq!(verify(&t2, &e2), Ok(()));
+        assert_eq!(t2.outputs.last().unwrap().value, FEEBOX_START + 4_320_000);
         let token = (
             TransactionOutpoint::new(t2.id(), 1),
             UtxoEntry::new(
@@ -1317,9 +1406,10 @@ mod lifecycle_tests {
             ),
         );
         let plan = plan_vault(
-            &me, &oracles, [9; 32], 1_000, 0.045, 0.025, 100.0, 1.232, TERM_DAA,
+            &me, &oracles, [9; 32], 1_000, 0.045, 0.025, 100.0, 1.232, TERM_DAA, 0.3,
         );
-        let (t2, _, tid) = build_vault_mint(&me, &[coin(2, 400)], &plan).unwrap();
+        let (t2, _, tid) =
+            build_vault_mint(&me, &[coin(2, 400)], &plan, &node_box_for(&oracles)).unwrap();
         let token = (
             TransactionOutpoint::new(t2.id(), 1),
             UtxoEntry::new(

@@ -77,10 +77,13 @@ submits them. Testnet only: its key file holds testnet coins and is never printe
 6. Price beacon: `... -- oracles-keygen` (5 local testnet oracle keys; you act as all five),
    `... -- beacon-create 0.045` (KAS price in USD), `... -- beacon-update 0.044` (3 of 5 sign,
    the DAA must move forward), `... -- beacon-show`.
-7. Fee box and M-watt: `... -- feebox-create`, `... -- mint 100 0.045 0.025` (100 M-watt at
+7. Fee boxes and M-watt: `... -- nodebox-create` (the oracle nodes' box; 3 of 5 withdraw),
+   `... -- feebox-create`, `... -- mint 100 0.045 0.025` (100 M-watt at
    $0.045/kWh, KAS $0.025; the vault and token are minted in one transaction and `verify_mint` is
    checked before sending), `... -- transfer <kaspatest:address> 30` (usage fee into your fee box).
-   On testnet add `--term 10` to `mint` for a 10-minute term instead of 24 hours.
+   On testnet add `--term 10` to `mint` for a 10-minute term instead of 24 hours. The mint
+   charges the term fee (`--term-fee`, default 0.3%): 92% stays in the vault for the miner, 8% goes
+   to the oracle nodes' box, and `verify_mint` checks the nodes were paid.
 8. After the term: `... -- redeem 0.024` (3 of 5 oracles sign the KAS price for the term end; you
    get your kWh value in KAS, and the vault stays open for other holders or pays the miner the rest).
 9. Pool: `... -- pool-create 50 90` (50 M-watt + 90 KAS; your receipt holds all shares),

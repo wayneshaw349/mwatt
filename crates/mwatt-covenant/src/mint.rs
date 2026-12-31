@@ -41,13 +41,23 @@ pub const TOKEN_DUST: u64 = 200_000_000;
 
 /// Build the mint transaction: `inputs[0]` (the miner's funding) authorizes both genesis groups.
 /// Returns the transaction (covenant bindings set) and the token id `T`.
+/// The oracle nodes' fee box, spent and recreated last in the mint to receive their share of the
+/// term fee (`crate::nodebox`).
+pub struct NodeBoxDeposit {
+    /// The box UTXO as an input (its signature script = deposit pushes + redeem).
+    pub input: TransactionInput,
+    /// KAS currently in the box.
+    pub amount: u64,
+}
+
 pub fn build_mint(
-    inputs: Vec<TransactionInput>,
+    mut inputs: Vec<TransactionInput>,
     vault_amount: u64,
     vault: &MultiVaultTerms,
     allocations: &[Allocation],
     token_terms: &TokenTerms,
     change: Vec<TransactionOutput>,
+    node_box: Option<NodeBoxDeposit>,
 ) -> (Transaction, [u8; 32]) {
     assert!(!allocations.is_empty());
     let token_outs: Vec<TransactionOutput> = allocations
@@ -80,6 +90,15 @@ pub fn build_mint(
     )];
     outputs.extend(token_outs);
     outputs.extend(change);
+    if let Some(nb) = node_box {
+        // The nodes' share of the term fee goes into their box (last input -> last output).
+        let share = crate::nodebox::node_share(vault.term_fee) as u64;
+        outputs.push(TransactionOutput::new(
+            nb.amount + share,
+            crate::nodebox::nodebox_spk(&vault.oracle_keys, vault.oracle_threshold),
+        ));
+        inputs.push(nb.input);
+    }
     let k = allocations.len() as u32;
     // Covenant bindings need a Toccata (version 1) transaction; its inputs must carry compute
     // budgets (`TransactionInput::new_with_compute_budget`, see `crate::exec::budget`).
@@ -109,12 +128,32 @@ pub struct MintProof {
 }
 
 /// Wallet check of a mint transaction, given the token redeem scripts (from the minter) in
-/// output order. Fails unless the vault's `outstanding` equals all units ever minted under `T`.
+/// output order. Fails unless the vault's `outstanding` equals all units ever minted under `T`,
+/// and, when the vault records a term fee, unless the oracle nodes' fee box (the last input,
+/// holding `node_box_in` KAS) gained at least their share of it.
 pub fn verify_mint(
     tx: &Transaction,
     vault: &MultiVaultTerms,
     token_redeems: &[Vec<u8>],
+    node_box_in: Option<u64>,
 ) -> Result<MintProof, String> {
+    if vault.term_fee > 0 {
+        let held =
+            node_box_in.ok_or("this vault records a term fee: give the node box's prior amount")?;
+        let last = tx.outputs.last().ok_or("no outputs")?;
+        if last.script_public_key
+            != crate::nodebox::nodebox_spk(&vault.oracle_keys, vault.oracle_threshold)
+        {
+            return Err("the last output is not the oracle nodes' fee box".into());
+        }
+        let share = crate::nodebox::node_share(vault.term_fee) as u64;
+        if last.value < held + share {
+            return Err(format!(
+                "the nodes' box gained {} sompi, less than their share of {share}",
+                last.value.saturating_sub(held)
+            ));
+        }
+    }
     let vault_out = tx.outputs.first().ok_or("no outputs")?;
     let vb = vault_out
         .covenant

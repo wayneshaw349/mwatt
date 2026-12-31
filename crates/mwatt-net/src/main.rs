@@ -15,6 +15,7 @@
 //!   mwatt-net beacon-create <kas_usd>   put the price beacon on chain
 //!   mwatt-net beacon-update <kas_usd>   post a newer price (3 of 5 oracles sign)
 //!   mwatt-net beacon-show               what this folder's beacon holds
+//!   mwatt-net nodebox-create            open the oracle nodes' fee box (their 8% of term fees)
 //!   mwatt-net feebox-create             open your miner fee box (usage fees collect there)
 //!   mwatt-net mint <mwatt> <kwh> <kas>  mint a vault + your M-watt (supply proof checked first)
 //!   mwatt-net transfer <address> <mwatt> send M-watt; usage fee goes into your fee box
@@ -62,6 +63,7 @@ struct Opts {
     net: u32,
     fee: u64,
     term_minutes: i64,
+    term_fee_pct: f64,
     args: Vec<String>,
 }
 
@@ -71,6 +73,7 @@ fn opts() -> Opts {
         net: 10,
         fee: 20_000,
         term_minutes: 1440,
+        term_fee_pct: 0.3,
         args: vec![],
     };
     let mut it = std::env::args().skip(1);
@@ -90,6 +93,12 @@ fn opts() -> Opts {
                     .unwrap_or_else(|| die("--fee <sompi>"))
             }
             "--public" => o.rpc = "public".into(),
+            "--term-fee" => {
+                o.term_fee_pct = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_else(|| die("--term-fee <percent>"))
+            }
             "--term" => {
                 o.term_minutes = it
                     .next()
@@ -733,6 +742,26 @@ async fn main() {
                 1e8 / p as f64
             );
         }
+        Some("nodebox-create") => {
+            let k = load_key();
+            let keys: Vec<[u8; 32]> = load_oracles().iter().map(cov::xonly).collect();
+            let c = connect(&o).await;
+            let u = utxos_of(&c, &address_of(&k)).await;
+            let (tx, _) = cov::build_nodebox_create(&k, &u, &keys).unwrap_or_else(|e| die(&e));
+            let id = c
+                .submit_transaction(RpcTransaction::from(&tx), false)
+                .await
+                .unwrap_or_else(|e| die(&format!("node refused: {e}")));
+            state_set(&[
+                ("nodebox_tx", hex::encode(id.as_bytes())),
+                ("nodebox_index", "0".into()),
+                ("nodebox_kas", cov::FEEBOX_START.to_string()),
+            ]);
+            println!(
+                "oracle nodes' fee box created with {} KAS (3 of 5 operators withdraw) - tx {id}",
+                cov::FEEBOX_START as f64 / 1e8
+            );
+        }
         Some("feebox-create") => {
             let k = load_key();
             let c = connect(&o).await;
@@ -782,14 +811,36 @@ async fn main() {
                 mwatt,
                 full_kwh,
                 term_daa,
+                o.term_fee_pct,
+            );
+            let node_box = (
+                TransactionOutpoint::new(
+                    hash_of(&state_get("nodebox_tx").unwrap_or_else(|| {
+                        die("no node fee box yet - run `mwatt-net nodebox-create` first")
+                    })),
+                    need("nodebox_index").parse().unwrap(),
+                ),
+                UtxoEntry::new(
+                    need("nodebox_kas").parse().unwrap(),
+                    mwatt_covenant::nodebox::nodebox_spk(&keys, cov::ORACLE_THRESHOLD),
+                    0,
+                    false,
+                    None,
+                ),
             );
             let u = utxos_of(&c, &address_of(&k)).await;
-            let (tx, _, tid) = cov::build_vault_mint(&k, &u, &plan).unwrap_or_else(|e| die(&e));
+            let (tx, _, tid) =
+                cov::build_vault_mint(&k, &u, &plan, &node_box).unwrap_or_else(|e| die(&e));
             let id = c
                 .submit_transaction(RpcTransaction::from(&tx), false)
                 .await
                 .unwrap_or_else(|e| die(&format!("node refused: {e}")));
+            let nb_last = tx.outputs.len() - 1;
             state_set(&[
+                ("term_fee", plan.terms.term_fee.to_string()),
+                ("nodebox_tx", hex::encode(id.as_bytes())),
+                ("nodebox_index", nb_last.to_string()),
+                ("nodebox_kas", tx.outputs[nb_last].value.to_string()),
                 ("mint_tx", hex::encode(id.as_bytes())),
                 ("token_id", hex::encode(tid)),
                 ("token_tx", hex::encode(id.as_bytes())),
@@ -812,6 +863,12 @@ async fn main() {
                     hex::encode(tx.outputs[0].covenant.unwrap().covenant_id.as_bytes()),
                 ),
             ]);
+            println!(
+                "term fee {:.4} KAS: {:.4} to the miner (in the vault), {:.4} to the oracle nodes' box",
+                plan.terms.term_fee as f64 / 1e8,
+                (plan.terms.term_fee - mwatt_covenant::nodebox::node_share(plan.terms.term_fee)) as f64 / 1e8,
+                mwatt_covenant::nodebox::node_share(plan.terms.term_fee) as f64 / 1e8
+            );
             println!(
                 "minted {mwatt} M-watt (supply proof checked) - vault {:.4} KAS, tx {id}",
                 plan.vault_kas as f64 / 1e8
@@ -917,6 +974,7 @@ async fn main() {
                 oracle_threshold: cov::ORACLE_THRESHOLD,
                 opened_at: opened,
                 beacon_id: beacon_id.as_bytes(),
+                term_fee: need("term_fee").parse().unwrap_or(0),
             };
             let token_terms = mwatt_covenant::token::TokenTerms {
                 miner_key: cov::xonly(&k),
@@ -1125,9 +1183,9 @@ async fn main() {
             println!("mwatt-net - M-watt testnet tool (TESTNET ONLY)\n");
             println!("  keygen | address | status | balance | send <address> <kas> | budgets");
             println!("  oracles-keygen | beacon-create <kas_usd> | beacon-update <kas_usd> | beacon-show");
-            println!("  feebox-create | mint <mwatt> <kwh_usd> <kas_usd> | transfer <kaspatest:address> <mwatt> | redeem <kas_usd>");
+            println!("  nodebox-create | feebox-create | mint <mwatt> <kwh_usd> <kas_usd> | transfer <kaspatest:address> <mwatt> | redeem <kas_usd>");
             println!("  pool-create <mwatt> <kas> | buy <kas> | sell");
-            println!("  options: --public (use a community testnet node) | --rpc ws://127.0.0.1:17210   --net 10|12   --fee <sompi>   --term <minutes> (mint; default 1440)");
+            println!("  options: --public (use a community testnet node) | --rpc ws://127.0.0.1:17210   --net 10|12   --fee <sompi>   --term <minutes> (mint; default 1440)   --term-fee <percent> (mint; default 0.3)");
         }
     }
 }

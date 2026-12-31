@@ -54,6 +54,7 @@ fn world() -> W {
         oracle_threshold: 2,
         opened_at: 1_000,
         beacon_id: B_ID,
+        term_fee: 0,
     };
     W { oracles, terms }
 }

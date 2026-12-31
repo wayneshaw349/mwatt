@@ -205,6 +205,14 @@ inputs: output 0 is the vault again (same script and units outstanding) holding 
 `keep = owed(O)`, output 1 pays the miner at least `vault - keep - FEE_MAX` (> 0). Holders who
 have not redeemed lose nothing; a second sweep finds nothing to take.
 
+## 11f. Term fee and the oracle nodes' fee box (`mwatt-covenant::nodebox`)
+
+The holder pays the term fee at mint. 92% stays in the vault (the miner receives it with the
+remainder); 8% is deposited into the oracle nodes' fee box, spent and recreated as the mint's last
+input and output. The vault script records the term fee, and `verify_mint` checks that the box
+gained at least 8% of it. The node box accepts deposits from anyone; withdrawing needs signatures
+from a threshold of the oracle operators (e.g. 3 of 5) and always leaves at least 1 KAS.
+
 ## 11e. Mint and supply check (`mwatt-covenant::mint`)
 
 One transaction mints the vault (output 0, its own genesis) and every M-watt token (outputs

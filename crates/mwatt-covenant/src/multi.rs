@@ -61,6 +61,9 @@ pub struct MultiVaultTerms {
     pub opened_at: i64,
     /// Covenant id of the price beacon (see `beacon`).
     pub beacon_id: [u8; 32],
+    /// Term fee the holders paid at mint (sompi). Recorded in the vault script so the mint check
+    /// can confirm the oracle nodes received their share (`crate::nodebox`).
+    pub term_fee: i64,
 }
 
 fn spk_bytes(spk: &ScriptPublicKey) -> Vec<u8> {
@@ -82,6 +85,8 @@ fn rest_with_len(
     token_redeem_len: i64,
 ) -> Result<Vec<u8>, ScriptBuilderError> {
     let mut b = ScriptBuilder::new();
+    // The term fee is committed in the script (no effect on spending rules).
+    b.add_i64(t.term_fee)?.add_op(OpDrop)?;
     // Entry: P D sig_{n-1} .. sig_0 path T O
     let n = t.oracle_keys.len() as i64;
     let redeem_len = HEADER_LEN as i64 + rest_len;
