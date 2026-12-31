@@ -159,7 +159,7 @@ rate are the vault's terms, copied unchanged into every output.
 
 - **Usage fee:** every transfer that moves key-owned units (not burns) pays
   `rate x min(10, ceil(units / 100,000)) / 10` sompi (`rate` from the vault's terms) into the backing miner's **fee box**: the box is the transaction's last
-  input and comes back as its last output holding at least `old + rate`. Pool-owned reserves are
+  input and comes back as its last output holding at least `old + fee`. Pool-owned reserves are
   not charged; the trader's side of a swap is. (A separate fee output would be far too small for
   Kaspa's storage-mass rule, KIP-9.)
 - **Fee box** (`mwatt-covenant::feebox`, redeem `<miner key> BODY`): deposit (anyone) requires it
