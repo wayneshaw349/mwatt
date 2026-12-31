@@ -321,3 +321,71 @@ fn miners_quote_their_own_fee_and_the_cheapest_is_used() {
     assert_eq!(e.vault(v2).unwrap().miner, "cheap");
     assert_eq!(e.vault(v2).unwrap().fee_ppm, floor);
 }
+
+#[test]
+fn rollover_stops_after_four_terms_unless_renewed() {
+    let mut e = setup(0.05, 0.05);
+    e.mint("alice", units(100.0), true).unwrap();
+    for _ in 0..3 {
+        hold(&mut e, 24, 0.05);
+        assert_eq!(e.outstanding_units(), units(100.0), "still rolling");
+    }
+    // Fourth term ends: settled to KAS, with the fees paid so far reported.
+    let a0 = e.balance("alice");
+    hold(&mut e, 24, 0.05);
+    assert_eq!(e.outstanding_units(), 0);
+    assert_eq!(e.balance("alice") - a0, kas(100.0));
+    let paid = e.events.iter().find_map(|x| match x {
+        Event::RolloverStopped {
+            reason: RollStop::MaxTerms,
+            total_fee_ppm,
+            ..
+        } => Some(*total_fee_ppm),
+        _ => None,
+    });
+    assert_eq!(
+        paid,
+        Some(4 * e.vaults[0].fee_ppm),
+        "four terms of fees reported"
+    );
+    assert!(
+        paid.unwrap() <= USDT_ROUND_TRIP_PPM,
+        "about one USDT round trip at most"
+    );
+}
+
+#[test]
+fn rollover_stops_when_the_quote_rises_above_the_cap() {
+    let mut e = setup(0.05, 0.05);
+    e.mint("alice", units(100.0), true).unwrap();
+    // The only miner raises his quote to 0.3% a term (a bear).
+    e.offers[0].min_fee_ppm = 3_000;
+    let a0 = e.balance("alice");
+    hold(&mut e, 24, 0.05);
+    assert_eq!(
+        e.outstanding_units(),
+        0,
+        "settled instead of rolling at 0.3%"
+    );
+    assert_eq!(e.balance("alice") - a0, kas(100.0));
+    assert!(e.events.iter().any(|x| matches!(
+        x,
+        Event::RolloverStopped {
+            reason: RollStop::QuoteAboveCap,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn the_pool_always_rolls() {
+    let mut e = setup(0.05, 0.05);
+    e.fund("pool", kas(10_000.0));
+    e.set_always_roll("pool", true);
+    e.mint("pool", units(100.0), true).unwrap();
+    e.offers[0].min_fee_ppm = 3_000;
+    for _ in 0..6 {
+        hold(&mut e, 24, 0.05);
+    }
+    assert_eq!(e.outstanding_units(), units(100.0), "pool keeps its stock");
+}

@@ -211,6 +211,16 @@ inputs: output 0 is the vault again (same script and units outstanding) holding 
 `keep = owed(O)`, output 1 pays the miner at least `vault - keep - FEE_MAX` (> 0). Holders who
 have not redeemed lose nothing; a second sweep finds nothing to take.
 
+## 11h. Rollover guardrails (wallet / `mwatt-core`)
+
+Rollover is opt-in. It runs at most 4 terms in a row (about where daily fees at the minimum add up
+to a USDT round trip) and stops early if the next term would cost more than 0.15% (a falling
+market, where USDT is cheaper within two days). A stopped holder is paid at the ending term's kWh
+price like any other holder, and the wallet reports the fees paid over the rolled terms beside the
+USDT cost. Minting again renews it. The trading pool is exempt and always rolls, paid from its
+trading fees. On chain a rollover is a redemption and a new mint in one transaction, so these are
+wallet rules, not covenant rules.
+
 ## 11g. Miner offers and the fee market (`mwatt-covenant::offer`)
 
 Each miner's backing waits on chain in an **offer** UTXO: `<quote_ppm8> <miner_key32> BODY`. The

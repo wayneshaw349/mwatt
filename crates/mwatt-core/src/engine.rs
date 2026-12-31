@@ -108,6 +108,14 @@ pub enum Event {
         vault: u64,
         holder: Addr,
     },
+    /// A rollover guardrail settled the holder's units to KAS instead of rolling them.
+    RolloverStopped {
+        vault: u64,
+        holder: Addr,
+        reason: RollStop,
+        /// Fees paid over the rolled terms so far (ppm of value); compare `USDT_ROUND_TRIP_PPM`.
+        total_fee_ppm: Ppm,
+    },
     PauseChanged {
         paused: bool,
     },
@@ -118,6 +126,22 @@ pub struct PauseState {
     pub paused: bool,
     pub clear_days: u32,
 }
+
+/// Why a rollover stopped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RollStop {
+    /// Already rolled `MAX_ROLL_TERMS` terms: past that, a USDT round trip is cheaper.
+    MaxTerms,
+    /// The next term would cost more than `ROLL_QUOTE_CAP_PPM` (a falling market).
+    QuoteAboveCap,
+}
+
+/// Rollover runs at most this many terms in a row (the first included) unless renewed: about the
+/// point where daily fees at the minimum add up to a USDT round trip.
+pub const MAX_ROLL_TERMS: u32 = 4;
+/// Rollover stops if the next term's fee is above this (0.15% a day: past it, USDT is cheaper
+/// within two days).
+pub const ROLL_QUOTE_CAP_PPM: Ppm = 1_500;
 
 /// Full system state.
 pub struct Engine {
@@ -137,6 +161,11 @@ pub struct Engine {
     pub oracle_log: Vec<(u64, NanoUsd)>,
     /// Current energy fee per transfer (sompi); copied into each vault at mint.
     pub transfer_fee_cap: Sompi,
+    /// Terms rolled in a row per holder, and fees paid over them (ppm).
+    pub roll_terms: BTreeMap<Addr, u32>,
+    pub roll_fee_ppm: BTreeMap<Addr, Ppm>,
+    /// Holders exempt from the rollover guardrails (the trading pool).
+    pub always_roll: BTreeSet<Addr>,
     next_id: u64,
 }
 
@@ -162,6 +191,9 @@ impl Engine {
                 kwh_price as f64 / NANO_PER_USD as f64,
                 kas_price as f64 / NANO_PER_USD as f64,
             ) as Sompi,
+            roll_terms: BTreeMap::new(),
+            roll_fee_ppm: BTreeMap::new(),
+            always_roll: BTreeSet::new(),
             next_id: 1,
         };
         e.refresh_stats();
@@ -282,7 +314,44 @@ impl Engine {
 
     /// Mint `units` for `holder`. The holder pays units x KAS per M-watt plus the fee; the cheapest
     /// acceptable offer adds 50%. Returns the new vault id.
+    /// Mint for `holder`. With `rollover`, the units roll into new terms when this one ends,
+    /// within the guardrails (`MAX_ROLL_TERMS`, `ROLL_QUOTE_CAP_PPM`); minting again renews them.
     pub fn mint(&mut self, holder: &str, units: MicroUnits, rollover: bool) -> Result<u64, Error> {
+        let id = self.mint_term(holder, units, rollover)?;
+        self.roll_terms.insert(holder.into(), 1);
+        let fee = self
+            .vaults
+            .iter()
+            .find(|v| v.id == id)
+            .map(|v| v.fee_ppm)
+            .unwrap_or(0);
+        self.roll_fee_ppm.insert(holder.into(), fee);
+        Ok(id)
+    }
+
+    /// Exempt `who` (the trading pool) from the rollover guardrails, or not.
+    pub fn set_always_roll(&mut self, who: &str, on: bool) {
+        if on {
+            self.always_roll.insert(who.into());
+        } else {
+            self.always_roll.remove(who);
+        }
+    }
+
+    /// The fee (ppm) a mint of `units` would pay right now: the cheapest miner quote with enough
+    /// backing, lifted to the minimum.
+    pub fn quote_ppm(&self, units: MicroUnits) -> Option<Ppm> {
+        let kwh = self.kwh_today?;
+        let floor = self.current_fee_ppm();
+        let miner_lock = kas_for_units(units, kwh, self.kas_oracle.price) / 2;
+        self.offers
+            .iter()
+            .filter(|o| o.locked >= miner_lock && o.max_units >= units)
+            .map(|o| o.min_fee_ppm.max(floor))
+            .min()
+    }
+
+    fn mint_term(&mut self, holder: &str, units: MicroUnits, rollover: bool) -> Result<u64, Error> {
         if units == 0 {
             return Err(Error::ZeroAmount);
         }
@@ -510,11 +579,29 @@ impl Engine {
         let v = self.vault(id).unwrap().clone();
 
         // What each holder is owed. Rolling holders settle at the newest published day-ahead price.
+        // Rollover guardrails, decided before settling: a stopped holder is paid at this term's
+        // kWh price like any other; one who rolls is valued at the next term's.
+        let mut stops: BTreeMap<Addr, RollStop> = BTreeMap::new();
+        if reason == CloseReason::Expired {
+            for (h, &u) in v.holders.iter().filter(|(h, _)| v.rollover.contains(*h)) {
+                if self.always_roll.contains(h) {
+                    continue;
+                }
+                if self.roll_terms.get(h).copied().unwrap_or(1) >= MAX_ROLL_TERMS {
+                    stops.insert(h.clone(), RollStop::MaxTerms);
+                } else if self.quote_ppm(u).is_some_and(|q| q > ROLL_QUOTE_CAP_PPM) {
+                    stops.insert(h.clone(), RollStop::QuoteAboveCap);
+                }
+            }
+        }
         let owed: Vec<(Addr, MicroUnits, Sompi)> = v
             .holders
             .iter()
             .map(|(h, &u)| {
-                let kwh = if v.rollover.contains(h) && reason == CloseReason::Expired {
+                let kwh = if v.rollover.contains(h)
+                    && !stops.contains_key(h)
+                    && reason == CloseReason::Expired
+                {
                     kwh_next.unwrap_or(v.kwh_price)
                 } else {
                     v.kwh_price
@@ -563,13 +650,34 @@ impl Engine {
         if reason == CloseReason::Expired {
             for (h, u, _) in owed {
                 if v.rollover.contains(&h) {
-                    match self.mint(&h, u, true) {
-                        Ok(new_id) => self.events.push(Event::RolledOver {
-                            from_vault: id,
-                            to_vault: new_id,
+                    let done = self.roll_terms.get(&h).copied().unwrap_or(1);
+                    let paid = self.roll_fee_ppm.get(&h).copied().unwrap_or(0);
+                    if let Some(reason) = stops.remove(&h) {
+                        self.events.push(Event::RolloverStopped {
+                            vault: id,
                             holder: h,
-                            units: u,
-                        }),
+                            reason,
+                            total_fee_ppm: paid,
+                        });
+                        continue;
+                    }
+                    match self.mint_term(&h, u, true) {
+                        Ok(new_id) => {
+                            let fee = self
+                                .vaults
+                                .iter()
+                                .find(|x| x.id == new_id)
+                                .map(|x| x.fee_ppm)
+                                .unwrap_or(0);
+                            self.roll_terms.insert(h.clone(), done + 1);
+                            self.roll_fee_ppm.insert(h.clone(), paid + fee);
+                            self.events.push(Event::RolledOver {
+                                from_vault: id,
+                                to_vault: new_id,
+                                holder: h,
+                                units: u,
+                            })
+                        }
                         Err(_) => self.events.push(Event::RolloverFailed {
                             vault: id,
                             holder: h,
