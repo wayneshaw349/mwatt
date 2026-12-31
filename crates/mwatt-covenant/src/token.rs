@@ -43,7 +43,7 @@ const MINER_KEY_AT: i64 = 44;
 const RATE_AT: i64 = 77;
 
 /// Terms shared by every token of one vault: the backing miner's x-only key (paid the usage fee)
-/// and the flat usage fee in sompi per transfer, fixed at mint from the network's electricity
+/// and the full usage fee in sompi per transfer (smaller transfers pay their share), fixed at mint from the network's electricity
 /// per on-chain transaction (see `mwatt_core::fee::transfer_fee_kwh`).
 #[derive(Clone, Copy, Debug)]
 pub struct TokenTerms {
@@ -199,7 +199,7 @@ fn body_with_len(body_len: i64) -> Result<Vec<u8>, ScriptBuilderError> {
     b.add_i64(5)?.add_op(OpPick)?; // uA
     b.add_op(OpEndIf)?;
     // ---- Usage fee to the backing miner: base = max(key-owned units in, key-owned units out);
-    //      fee = flat rate per transfer if base > 0, paid into the miner's fee box (last input -> last output,
+    //      fee = rate in tenths (one tenth per 100 M-watt moved, up to all of it), paid into the miner's fee box (last input -> last output,
     //      gaining at least the fee; see `crate::feebox`). ----
     //   depths: sumOut0 total1 B2 ID3 n4 kA5 uA6 oA7 kB8 uB9 oB10 sig11
     b.add_i64(5)?
@@ -227,11 +227,17 @@ fn body_with_len(body_len: i64) -> Result<Vec<u8>, ScriptBuilderError> {
         .add_op(OpAdd)?
         .add_op(OpTxInputScriptSigSubstr)?
         .add_op(OpBin2Num)?;
-    //   flat fee: the whole rate whenever key-owned units move (base > 0), else nothing
-    b.add_op(OpSwap)?
-        .add_i64(0)?
-        .add_op(OpGreaterThan)?
-        .add_op(OpMul)?;
+    //   fee in tenths: tenths = min(10, ceil(base / FEE_STEP_UNITS)); fee = rate x tenths / 10
+    b.add_op(OpSwap)?;
+    b.add_i64(FEE_STEP_UNITS - 1)?
+        .add_op(OpAdd)?
+        .add_i64(FEE_STEP_UNITS)?
+        .add_op(OpDiv)?;
+    b.add_i64(10)?
+        .add_op(OpMin)?
+        .add_op(OpMul)?
+        .add_i64(10)?
+        .add_op(OpDiv)?;
     b.add_op(OpDup)?.add_i64(0)?.add_op(OpGreaterThan)?;
     b.add_op(OpIf)?;
     // Fee box spk = 00 00 | aa 20 blake2b(0x20 miner_key BOX_BODY) 87
@@ -410,14 +416,14 @@ pub fn token_spk(owner: &[u8; 32], units: i64, kind: i64) -> ScriptPublicKey {
     token_spk_with(owner, units, kind, &TokenTerms::NONE)
 }
 
+/// The fee rises one tenth per this many units moved (100 M-watt); 1,000 M-watt and up pay it all.
+pub const FEE_STEP_UNITS: i64 = 100_000;
+
 /// Usage fee (sompi) for a transfer moving `units` key-owned units, as the script computes it:
-/// a flat fee per transfer (none when only covenant-owned units move, e.g. pool trades).
+/// `rate x min(10, ceil(units / 100 M-watt)) / 10` (none when only covenant-owned units move).
 pub fn usage_fee(units: i64, terms: &TokenTerms) -> i64 {
-    if units > 0 {
-        terms.fee_per_transfer
-    } else {
-        0
-    }
+    let tenths = ((units + FEE_STEP_UNITS - 1) / FEE_STEP_UNITS).min(10);
+    terms.fee_per_transfer * tenths / 10
 }
 
 /// The miner's fee box address (usage fees collect there; see `crate::feebox`).

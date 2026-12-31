@@ -53,8 +53,9 @@ util      = used / (used + offered)
 fee_term  = max(0.005%, 0.05% + 1.0 x trend + 0.05% x min(util, 0.8) + 2.0% x max(0, util - 0.8))
 ```
 
-Usage fee: every on-chain send pays a flat fee equal to the network's electricity per on-chain
-transaction, fixed in kWh at mint:
+Usage fee: every on-chain send pays part of the network's electricity per on-chain transaction,
+in tenths by size: `fee = full x min(10, ceil(M-watt moved / 100)) / 10` (1-100 M-watt pay a tenth,
+1,000 and up pay it all). The full fee is fixed in kWh at mint:
 `fee_kwh = hashrate (30-day avg) x fleet J/TH x 1 hour / on-chain transactions per hour (30-day avg)`,
 converted to KAS at the term's kWh and KAS prices. Lower hashrate lowers it; more traffic lowers
 it. Oracles report hashrate and the transaction count (3 of 5 must agree). About 1.2 kWh
@@ -156,8 +157,8 @@ Each token UTXO: P2SH of `<owner, 32 bytes> <units, 8 bytes> <kind: OP_1 | OP_2>
 bytes> <fee rate, 8 bytes> BODY`, carrying the M-watt covenant id (KIP-20). The miner key and fee
 rate are the vault's terms, copied unchanged into every output.
 
-- **Usage fee:** every transfer that moves key-owned units (not burns) pays the flat `rate` (sompi,
-  from the vault's terms) into the backing miner's **fee box**: the box is the transaction's last
+- **Usage fee:** every transfer that moves key-owned units (not burns) pays
+  `rate x min(10, ceil(units / 100,000)) / 10` sompi (`rate` from the vault's terms) into the backing miner's **fee box**: the box is the transaction's last
   input and comes back as its last output holding at least `old + rate`. Pool-owned reserves are
   not charged; the trader's side of a swap is. (A separate fee output would be far too small for
   Kaspa's storage-mass rule, KIP-9.)

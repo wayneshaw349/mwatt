@@ -158,7 +158,8 @@ fn transfer_pays_usage_fee_to_backing_miner_and_both_holders_settle() {
     let miner0 = e.balance("miner");
     let a0 = e.balance("alice");
     e.transfer(v, "alice", "bob", units(30.0)).unwrap();
-    let fee = kas_for_units(units(30.0), usd(0.05), usd(0.05)) / 10_000; // 0.01%
+    let cap = e.vault(v).unwrap().transfer_fee_cap;
+    let fee = cap / 10; // up to 100 M-watt: one tenth of the full energy fee
     assert_eq!(e.balance("miner") - miner0, fee);
     assert_eq!(a0 - e.balance("alice"), fee);
     let b0 = e.balance("bob");

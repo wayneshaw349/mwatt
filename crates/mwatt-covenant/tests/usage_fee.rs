@@ -197,9 +197,9 @@ fn send(
 #[test]
 fn transfer_pays_the_miner_its_usage_fee() {
     let t = terms();
-    // Alice holds 100 M-watt and sends 30: one transfer, one flat fee into the fee box.
+    // Alice holds 100 M-watt and sends 30: she moves 100 M-watt (30 + 70 change): one tenth.
     let fee = usage_fee(100_000, &t) as u64;
-    assert_eq!(fee, 216_000_000); // flat, whatever the amount
+    assert_eq!(fee, 21_600_000); // up to 100 M-watt: one tenth of the full 2.16 KAS
     assert_eq!(
         send(100_000, 30_000, Some((miner_fee_spk(&t), fee)), None, false),
         Ok(())
@@ -279,4 +279,56 @@ fn outputs_cannot_drop_or_change_the_fee_terms() {
 fn redeeming_against_a_vault_pays_no_usage_fee() {
     // A burn needs no fee output (the vault redemption has its own rules).
     assert_eq!(send(100_000, 0, None, None, true), Ok(()));
+}
+
+#[test]
+fn fee_rises_in_tenths_and_is_capped() {
+    let t = terms();
+    // 1 M-watt pays one tenth; 250 M-watt pays three tenths.
+    let small = usage_fee(1_000, &t) as u64;
+    assert_eq!(small, 21_600_000);
+    assert_eq!(usage_fee(250_000, &t), 64_800_000);
+    assert_eq!(
+        send(
+            250_000,
+            100_000,
+            Some((miner_fee_spk(&t), 64_800_000)),
+            None,
+            false
+        ),
+        Ok(())
+    );
+    assert!(send(
+        250_000,
+        100_000,
+        Some((miner_fee_spk(&t), 43_200_000)),
+        None,
+        false
+    )
+    .is_err());
+    assert_eq!(
+        send(1_000, 400, Some((miner_fee_spk(&t), small)), None, false),
+        Ok(())
+    );
+    assert!(send(
+        1_000,
+        400,
+        Some((miner_fee_spk(&t), small - 1)),
+        None,
+        false
+    )
+    .is_err());
+    // 5,000 M-watt pays the full fee, not five times it.
+    let big = usage_fee(5_000_000, &t) as u64;
+    assert_eq!(big, 216_000_000);
+    assert_eq!(
+        send(
+            5_000_000,
+            1_000_000,
+            Some((miner_fee_spk(&t), big)),
+            None,
+            false
+        ),
+        Ok(())
+    );
 }

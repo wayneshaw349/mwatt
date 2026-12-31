@@ -62,6 +62,8 @@ pub struct Vault {
     pub opened_at: u64,
     pub ends_at: u64,
     pub fee_ppm: Ppm,
+    /// Full usage fee per transfer (sompi), fixed at mint from `fee::transfer_fee_kwh`.
+    pub transfer_fee_cap: Sompi,
     pub holders: BTreeMap<Addr, MicroUnits>,
     pub rollover: BTreeSet<Addr>,
     pub closed: Option<CloseReason>,
@@ -133,6 +135,8 @@ pub struct Engine {
     pub events: Vec<Event>,
     /// Oracle prices recorded at each tick: (time, price).
     pub oracle_log: Vec<(u64, NanoUsd)>,
+    /// Current energy fee per transfer (sompi); copied into each vault at mint.
+    pub transfer_fee_cap: Sompi,
     next_id: u64,
 }
 
@@ -152,6 +156,12 @@ impl Engine {
             node_pool: 0,
             events: vec![],
             oracle_log: vec![(0, kas_price)],
+            // December 2026 network: ~224 PH/s, ~110 J/TH fleet, ~20,000 transactions an hour.
+            transfer_fee_cap: transfer_fee_sompi(
+                transfer_fee_kwh(224e15, 110.0, 20_000.0),
+                kwh_price as f64 / NANO_PER_USD as f64,
+                kas_price as f64 / NANO_PER_USD as f64,
+            ) as Sompi,
             next_id: 1,
         };
         e.refresh_stats();
@@ -317,6 +327,7 @@ impl Engine {
             opened_at: self.now,
             ends_at: self.now + term_hours * HOUR,
             fee_ppm: fee,
+            transfer_fee_cap: self.transfer_fee_cap,
             holders,
             rollover: ro,
             closed: None,
@@ -349,7 +360,8 @@ impl Engine {
 
     // ----- transfer -----
 
-    /// Send units of a vault's M-watt. The sender pays the 0.01% usage fee in KAS to the backing miner.
+    /// Send units of a vault's M-watt. The sender pays the usage fee in KAS to the backing miner:
+    /// the vault's energy fee scaled by size (`fee::usage_fee_sompi`).
     pub fn transfer(
         &mut self,
         vault_id: u64,
@@ -361,18 +373,19 @@ impl Engine {
             return Err(Error::ZeroAmount);
         }
         let price = self.kas_oracle.price;
-        let (miner, kwh, have) = {
+        let (miner, cap, have) = {
             let v = self.vault_mut(vault_id)?;
             (
                 v.miner.clone(),
-                v.kwh_price,
+                v.transfer_fee_cap,
                 v.holders.get(from).copied().unwrap_or(0),
             )
         };
         if have < units {
             return Err(Error::InsufficientUnits);
         }
-        let usage_fee = apply_ppm(kas_for_units(units, kwh, price), USAGE_FEE_PPM);
+        let _ = price;
+        let usage_fee = usage_fee_sompi(cap, units);
         self.debit(from, usage_fee)?;
         self.credit(&miner, usage_fee);
         let v = self.vault_mut(vault_id)?;

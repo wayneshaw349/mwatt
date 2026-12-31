@@ -18,7 +18,8 @@ pub const FEE_FLOOR_PPM: Ppm = 50; // 0.005%
 pub const FEE_BASE_PPM: Ppm = 500; // 0.05%
 pub const UTIL_LOW_PPM: f64 = 500.0; // 0.05% across 0..80% use
 pub const UTIL_HIGH_PPM: f64 = 20_000.0; // 2.0% per unit of use above 80%
-pub const USAGE_FEE_PPM: Ppm = 100; // 0.01% per send
+/// Transfers of this many M-watt or more pay the full energy fee; smaller ones pay their share.
+pub const FULL_FEE_MWATT: u128 = 1_000;
 pub const NODE_SHARE_PPM: Ppm = 80_000; // 8% of term fees
 
 /// Market statistics derived from daily KAS closes.
@@ -99,6 +100,18 @@ pub fn transfer_fee_kwh(hashrate_hs: f64, fleet_j_per_th: f64, tx_per_hour: f64)
     kwh_per_hour / tx_per_hour
 }
 
+/// Usage fee for one transfer: the energy fee (`cap`, sompi) in tenths, one tenth per 100 M-watt
+/// moved (rounded up), never more than the full fee.
+///
+/// ```text
+/// fee = cap x min(10, ceil(units moved / 100 M-watt)) / 10
+/// ```
+pub fn usage_fee_sompi(cap: Sompi, units: MicroUnits) -> Sompi {
+    let step = FULL_FEE_MWATT / 10 * MICRO_PER_UNIT;
+    let tenths = units.div_ceil(step).min(10);
+    cap * tenths / 10
+}
+
 /// That fee in sompi, at the term's kWh price and the KAS price (both in USD).
 pub fn transfer_fee_sompi(fee_kwh: f64, kwh_usd: f64, kas_usd: f64) -> i64 {
     (fee_kwh * kwh_usd / kas_usd * 1e8).round() as i64
@@ -171,5 +184,16 @@ mod tests {
         // At $0.045/kWh and KAS $0.025: about 2.2 KAS per transfer.
         let s = transfer_fee_sompi(kwh, 0.045, 0.025);
         assert!(s > 220_000_000 && s < 223_000_000, "{s}");
+    }
+
+    #[test]
+    fn fee_rises_in_tenths_up_to_the_full_fee() {
+        let cap = 220_000_000; // 2.2 KAS
+        assert_eq!(usage_fee_sompi(cap, units(10.0)), 22_000_000); // up to 100 M-watt: a tenth
+        assert_eq!(usage_fee_sompi(cap, units(100.0)), 22_000_000);
+        assert_eq!(usage_fee_sompi(cap, units(150.0)), 44_000_000); // two tenths
+        assert_eq!(usage_fee_sompi(cap, units(500.0)), 110_000_000); // half
+        assert_eq!(usage_fee_sompi(cap, units(1_000.0)), cap);
+        assert_eq!(usage_fee_sompi(cap, units(50_000.0)), cap); // capped
     }
 }
