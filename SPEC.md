@@ -234,9 +234,9 @@ doing so spends the offer, so a pending mint against the old quote simply fails 
 overcharged. A script can't see other UTXOs, so choosing the cheapest offer is the wallet's job;
 the minimum is enforced on chain through `F`, and a quote below it is lifted to it.
 
-Default quote: a miner's wallet suggests the formula with the plain trend (noise included), which
-climbs quickly in a falling market (around 9% a month in a bear, as the first version of the
-fee did). The miner can quote lower or higher. Wallets show him the comparison with a USDT round
+Default quote: a miner's wallet suggests the minimum while KAS is within 10% of its highest close
+of the last 90 days, then creeps up in a straight line to 0.3% a day (about 9% a month) at 20%
+below that high, the usual mark of a bear market, and stays there while the bear lasts. The miner can quote lower or higher. Wallets show him the comparison with a USDT round
 trip (about 0.3% once): a quote of `q` per day is cheaper than USDT for `0.3% / q` days of
 protection; past that, holders use USDT, and at those times that is the best choice for them.
 

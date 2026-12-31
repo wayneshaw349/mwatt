@@ -67,7 +67,7 @@ struct Opts {
     term_minutes: i64,
     term_fee_pct: f64,
     floor_ppm: i64,
-    trend_pct: f64,
+    drawdown_pct: f64,
     args: Vec<String>,
 }
 
@@ -79,7 +79,7 @@ fn opts() -> Opts {
         term_minutes: 1440,
         term_fee_pct: 0.3,
         floor_ppm: 750,
-        trend_pct: 0.0,
+        drawdown_pct: 0.0,
         args: vec![],
     };
     let mut it = std::env::args().skip(1);
@@ -99,11 +99,11 @@ fn opts() -> Opts {
                     .unwrap_or_else(|| die("--fee <sompi>"))
             }
             "--public" => o.rpc = "public".into(),
-            "--trend" => {
-                o.trend_pct = it
+            "--drawdown" => {
+                o.drawdown_pct = it
                     .next()
                     .and_then(|v| v.parse().ok())
-                    .unwrap_or_else(|| die("--trend <percent fall a day>"))
+                    .unwrap_or_else(|| die("--drawdown <percent below the 90-day high>"))
             }
             "--floor" => {
                 o.floor_ppm = it
@@ -183,12 +183,16 @@ fn beacon_floor() -> i64 {
         .unwrap_or(0)
 }
 
-/// The default miner quote: the formula with the plain price trend (`--trend <percent a day>` on
-/// testnet, where there is no price history), so it climbs in a falling market. Never below the
-/// oracles' minimum in the beacon.
+/// The default miner quote: the minimum, creeping up as KAS falls from its 90-day high, to 0.3% a
+/// day (about 9% a month) at 20% down, a bear (`mwatt_core::fee::default_quote_ppm`). On testnet,
+/// where there is no price history, give the fall with `--drawdown <percent below the high>`.
 fn default_quote(o: &Opts) -> i64 {
-    let trend = o.trend_pct / 100.0;
-    (mwatt_core::fee::fee_ppm(trend, 1, 1) as i64).max(beacon_floor())
+    use mwatt_core::fee::*;
+    let floor = beacon_floor().max(fee_ppm(0.0, 1, 1) as i64);
+    let x =
+        ((o.drawdown_pct / 100.0 - CREEP_START) / (BEAR_DRAWDOWN - CREEP_START)).clamp(0.0, 1.0);
+    let q = floor as f64 + x * (BEAR_QUOTE_PPM as f64 - floor as f64).max(0.0);
+    (q.round() as i64).max(floor)
 }
 
 /// Show a miner how his quote compares with a holder's alternative, a USDT round trip.

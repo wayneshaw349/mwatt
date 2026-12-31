@@ -31,6 +31,8 @@ pub struct Stats {
     pub trend: f64,
     /// The plain trend, noise included: the default miner quote uses it (rises fast in a bear).
     pub trend_raw: f64,
+    /// How far the last close is below the highest close of the last 90 days (0.2 = 20% down).
+    pub drawdown_90d: f64,
     /// Mean absolute daily move over 7 days (volatility pause input).
     pub mean_abs_7d: f64,
 }
@@ -66,6 +68,9 @@ pub fn stats(closes: &[NanoUsd]) -> Stats {
     let w = tail(&r, window_days);
     let trend = (-mean(w) - TREND_NOISE_SE * std(w) / (w.len() as f64).sqrt()).max(0.0);
     let trend_raw = (-mean(w)).max(0.0);
+    let last90 = &closes[closes.len().saturating_sub(91)..];
+    let high = last90.iter().copied().max().unwrap_or(1).max(1) as f64;
+    let drawdown_90d = (1.0 - *closes.last().unwrap() as f64 / high).max(0.0);
     let mean_abs_7d = mean(&tail(&r, 7).iter().map(|x| x.abs()).collect::<Vec<_>>());
     Stats {
         vol_ratio,
@@ -73,6 +78,7 @@ pub fn stats(closes: &[NanoUsd]) -> Stats {
         term_hours,
         trend,
         trend_raw,
+        drawdown_90d,
         mean_abs_7d,
     }
 }
@@ -86,10 +92,22 @@ pub fn days_cheaper_than_usdt(quote_ppm: Ppm) -> f64 {
     USDT_ROUND_TRIP_PPM as f64 / quote_ppm.max(1) as f64
 }
 
-/// The default miner quote: the formula with the plain trend, so it climbs quickly in a falling
-/// market (around 9% a month in a bear). Miners may quote lower or higher; never below `floor`.
+/// A bear market: KAS at least 20% below its highest close of the last 90 days.
+pub const BEAR_DRAWDOWN: f64 = 0.20;
+/// The default quote starts rising once KAS is 10% below that high.
+pub const CREEP_START: f64 = 0.10;
+/// Default quote in a bear: 0.3% a day, about 9% a month.
+pub const BEAR_QUOTE_PPM: Ppm = 3_000;
+
+/// The default miner quote. It sits at the minimum (`fee_ppm`) and creeps up as KAS falls from
+/// its 90-day high: from 10% down it rises in a straight line to 0.3% a day (about 9% a month)
+/// at 20% down (a bear), and stays there while the bear lasts. Miners may quote lower or higher;
+/// never below the minimum.
 pub fn default_quote_ppm(s: &Stats, used: MicroUnits, offered: MicroUnits) -> Ppm {
-    fee_ppm(s.trend_raw, used, offered).max(fee_ppm(s.trend, used, offered))
+    let floor = fee_ppm(s.trend, used, offered);
+    let x = ((s.drawdown_90d - CREEP_START) / (BEAR_DRAWDOWN - CREEP_START)).clamp(0.0, 1.0);
+    let creep = floor as f64 + x * (BEAR_QUOTE_PPM as f64 - floor as f64).max(0.0);
+    (creep.round() as Ppm).max(floor)
 }
 
 /// Standard errors of noise a fall must exceed before the trend fee applies.
@@ -195,7 +213,7 @@ mod tests {
     }
 
     #[test]
-    fn default_quote_climbs_in_a_bear_and_is_never_below_the_minimum() {
+    fn default_quote_creeps_from_the_minimum_to_9_percent_a_month_in_a_bear() {
         let mut c = flat(70);
         let mut p = *c.last().unwrap() as f64;
         for _ in 0..30 {
@@ -203,13 +221,27 @@ mod tests {
             c.push(p as NanoUsd);
         }
         let s = stats(&c);
-        let floor = fee_ppm(s.trend, 500, 500);
-        let q = default_quote_ppm(&s, 500, 500);
-        assert!(q > floor);
-        // About 1% a day: well over 9% a month.
-        assert!(q as f64 * 30.0 / 1e4 > 9.0, "default {q} ppm a day");
+        // KAS 45% below its high: a bear, so the default is 9% a month (0.3% a day).
+        assert!(s.drawdown_90d > BEAR_DRAWDOWN);
+        assert_eq!(
+            default_quote_ppm(&s, 500, 500),
+            BEAR_QUOTE_PPM.max(fee_ppm(s.trend, 500, 500))
+        );
+        // Calm market: the default is the minimum.
         let calm = stats(&flat(91));
-        assert!(default_quote_ppm(&calm, 500, 500) >= fee_ppm(calm.trend, 500, 500));
+        assert_eq!(
+            default_quote_ppm(&calm, 500, 500),
+            fee_ppm(calm.trend, 500, 500)
+        );
+        // 15% down: halfway between the minimum and 0.3% a day.
+        let mut c = flat(91);
+        let last = *c.last().unwrap() as f64;
+        let high = *c[c.len() - 91..].iter().max().unwrap() as f64;
+        c.push((high * 0.85).min(last) as NanoUsd);
+        let h = stats(&c);
+        let q = default_quote_ppm(&h, 500, 500);
+        let f = fee_ppm(h.trend, 500, 500);
+        assert!(q > f && q < BEAR_QUOTE_PPM, "creeping: {q}");
         // 0.075% a day beats a 0.3% USDT round trip for 4 days.
         assert!((days_cheaper_than_usdt(750) - 4.0).abs() < 1e-9);
     }
