@@ -21,6 +21,8 @@ The full rules are in [SPEC.md](SPEC.md). The design paper explains the reasonin
 
 ## Run it
 
+Needs Rust 1.95 or newer (`rustup update stable`), because Kaspa's crates require it.
+
 ```
 cargo test            # rules and invariants
 cargo run --release -p mwatt-sim   # crash tests
