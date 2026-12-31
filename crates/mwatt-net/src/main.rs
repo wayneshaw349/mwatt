@@ -349,7 +349,7 @@ async fn connect(o: &Opts) -> KaspaRpcClient {
     if o.rpc == "public" {
         // A community public node over a secure (wss) connection, picked by the Kaspa resolver.
         let mut last_err = String::new();
-        for attempt in 1..=3 {
+        for attempt in 1..=6 {
             let resolver = kaspa_wrpc_client::Resolver::new(None, true);
             let c = match KaspaRpcClient::new(
                 WrpcEncoding::Borsh,
