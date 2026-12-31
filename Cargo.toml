@@ -1,5 +1,8 @@
 [workspace]
 resolver = "2"
+# `cargo test` skips the ZK research demo (BN254 is no longer considered secure); run it with
+# `cargo test -p mwatt-zk` or `cargo test --workspace`.
+default-members = ["crates/mwatt-core", "crates/mwatt-pool", "crates/mwatt-sim", "crates/mwatt-covenant", "crates/mwatt-cli", "crates/mwatt-net"]
 members = ["crates/mwatt-core", "crates/mwatt-pool", "crates/mwatt-sim", "crates/mwatt-covenant", "crates/mwatt-zk", "crates/mwatt-cli", "crates/mwatt-net"]
 
 [workspace.package]
