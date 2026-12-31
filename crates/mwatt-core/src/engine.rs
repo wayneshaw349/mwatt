@@ -139,9 +139,10 @@ pub enum RollStop {
 /// Rollover runs at most this many terms in a row (the first included) unless renewed: with the
 /// usage fee included, past three days at the minimum a USDT round trip is cheaper.
 pub const MAX_ROLL_TERMS: u32 = 3;
-/// Rollover stops if the next term's fee is above this (0.15% a day: past it, USDT is cheaper
-/// within two days).
-pub const ROLL_QUOTE_CAP_PPM: Ppm = 1_500;
+/// Rollover stops if the next term's fee is above this: 0.245% a day, where a day of M-watt plus
+/// a full transfer fee costs about the same as a USDT round trip. The steady 6.4% default (0.213%)
+/// rolls; a miner quoting above the cap does not.
+pub const ROLL_QUOTE_CAP_PPM: Ppm = 2_450;
 
 /// Full system state.
 pub struct Engine {

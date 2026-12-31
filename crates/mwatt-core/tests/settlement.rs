@@ -358,7 +358,7 @@ fn rollover_stops_after_three_terms_unless_renewed() {
 fn rollover_stops_when_the_quote_rises_above_the_cap() {
     let mut e = setup(0.05, 0.05);
     e.mint("alice", units(100.0), true).unwrap();
-    // The only miner raises his quote to 0.3% a term (a bear).
+    // The only miner raises his quote to 0.3% a term, above the 0.245% cap.
     e.offers[0].min_fee_ppm = 3_000;
     let a0 = e.balance("alice");
     hold(&mut e, 24, 0.05);
