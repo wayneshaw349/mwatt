@@ -30,8 +30,8 @@
 //! above `owed(outstanding)`; the vault continues unchanged holding exactly that, so holders who
 //! have not redeemed yet lose nothing. Early close is refused once the term has ended.
 //!
-//! On-chain-enforced minting comes in a later version; for now wallets check at mint that the
-//! vault's `T` and `outstanding` match the tokens created with it.
+//! Minting: see `crate::mint` (vault and tokens in one transaction; `verify_mint` proves the
+//! vault's `outstanding` equals every unit ever minted under `T`).
 
 use kaspa_consensus_core::tx::ScriptPublicKey;
 use kaspa_txscript::opcodes::codes::*;
