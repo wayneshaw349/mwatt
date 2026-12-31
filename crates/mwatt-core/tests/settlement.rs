@@ -294,3 +294,30 @@ fn rolling_holder_follows_rising_kwh_price() {
     assert_eq!(e.balance("alice") - b, kas(110.0));
     assert!(e.balance("alice") > a0 + kas(9.0));
 }
+
+#[test]
+fn miners_quote_their_own_fee_and_the_cheapest_is_used() {
+    let mut e = Engine::new(usd(0.0228), usd(0.045), calm_history(0.0228));
+    e.kas_oracle = KasOracle::new(usd(0.0228), 0);
+    e.fund("alice", kas(10_000.0));
+    e.fund("bear", kas(100_000.0));
+    e.fund("bull", kas(100_000.0));
+    // A worried miner quotes 1% a term, a confident one 0.2%; the holder gets the cheaper.
+    e.post_offer("bear", kas(100_000.0), units(1_000_000.0), 10_000)
+        .unwrap();
+    e.post_offer("bull", kas(100_000.0), units(1_000_000.0), 2_000)
+        .unwrap();
+    let floor = e.current_fee_ppm();
+    assert!(floor < 2_000);
+    let v = e.mint("alice", units(100.0), false).unwrap();
+    assert_eq!(e.vault(v).unwrap().miner, "bull");
+    assert_eq!(e.vault(v).unwrap().fee_ppm, 2_000.max(floor));
+    // A quote below the formula is lifted to the formula: the formula is the minimum.
+    e.fund("cheap", kas(100_000.0));
+    e.post_offer("cheap", kas(100_000.0), units(1_000_000.0), 0)
+        .unwrap();
+    let floor = e.current_fee_ppm();
+    let v2 = e.mint("alice", units(100.0), false).unwrap();
+    assert_eq!(e.vault(v2).unwrap().miner, "cheap");
+    assert_eq!(e.vault(v2).unwrap().fee_ppm, floor);
+}

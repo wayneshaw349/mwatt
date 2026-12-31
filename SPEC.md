@@ -48,9 +48,15 @@ Minting is refused while paused or when no offer can back the units.
 vol_ratio = vol_7d / vol_90d
 window    = clamp(round(60 / vol_ratio^2), 14, 60) days
 term      = clamp(round(24 / vol_ratio), 18, 24) hours
-trend     = max(0, -mean(daily KAS % change, last window days))
+trend     = max(0, -mean(daily KAS % change, last window days) - 2 x std / sqrt(window))
 util      = used / (used + offered)
 fee_term  = max(0.005%, 0.05% + 1.0 x trend + 0.05% x min(util, 0.8) + 2.0% x max(0, util - 0.8))
+
+The trend term only counts a fall larger than daily noise (two standard errors), so holders do
+not pay for random swings in a flat market. The formula is the minimum fee: each miner quotes
+his own fee per term (`min_fee_ppm` on his offer), and a mint uses the cheapest quote among
+miners with enough backing, lifted to the formula if it is below it. Miners who expect a falling
+market charge more; competition sets the price. The usage fee is unchanged.
 ```
 
 Usage fee: every on-chain send pays part of the network's electricity per on-chain transaction,

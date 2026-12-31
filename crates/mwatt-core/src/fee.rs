@@ -4,7 +4,7 @@
 //! vol_ratio = vol_7d / vol_90d
 //! window    = clamp(round(60 / vol_ratio^2), 14, 60) days
 //! term      = clamp(round(24 / vol_ratio), 18, 24) hours
-//! trend     = max(0, -mean(daily KAS % change, last `window` days))
+//! trend     = max(0, -mean(daily KAS % change, last `window` days) - 2 x std / sqrt(window))
 //! util      = used / (used + offered)
 //! fee_term  = max(0.005%, 0.05% + 1.0 x trend + 0.05% x min(util,0.8) + 2.0% x max(0, util-0.8))
 //! ```
@@ -60,7 +60,9 @@ pub fn stats(closes: &[NanoUsd]) -> Stats {
     let vr = vol_ratio.max(1e-9);
     let window_days = ((60.0 / (vr * vr)).round() as usize).clamp(14, 60);
     let term_hours = ((24.0 / vr).round() as u64).clamp(18, 24);
-    let trend = (-mean(tail(&r, window_days))).max(0.0);
+    // Only a real fall counts: the mean drop must exceed two standard errors of daily noise.
+    let w = tail(&r, window_days);
+    let trend = (-mean(w) - TREND_NOISE_SE * std(w) / (w.len() as f64).sqrt()).max(0.0);
     let mean_abs_7d = mean(&tail(&r, 7).iter().map(|x| x.abs()).collect::<Vec<_>>());
     Stats {
         vol_ratio,
@@ -70,6 +72,9 @@ pub fn stats(closes: &[NanoUsd]) -> Stats {
         mean_abs_7d,
     }
 }
+
+/// Standard errors of noise a fall must exceed before the trend fee applies.
+pub const TREND_NOISE_SE: f64 = 2.0;
 
 /// Term fee in ppm for the given trend and backing use (`used`, `offered` in micro-units).
 pub fn fee_ppm(trend: f64, used: MicroUnits, offered: MicroUnits) -> Ppm {
@@ -144,15 +149,30 @@ mod tests {
 
     #[test]
     fn falling_market_raises_fee() {
-        let mut c = flat(80);
+        let mut c = flat(70);
         let mut p = *c.last().unwrap() as f64;
-        for _ in 0..14 {
-            p *= 0.98; // 2% down every day
+        // A real fall, not noise: 2% down every day for a month (KAS -45%).
+        for _ in 0..30 {
+            p *= 0.98;
             c.push(p as NanoUsd);
         }
         let s = stats(&c);
-        assert!(s.trend > 0.004, "trend {}", s.trend);
-        assert!(fee_ppm(s.trend, 500, 500) > fee_ppm(0.0, 500, 500) + 4_000);
+        assert!(s.trend > 0.003, "trend {}", s.trend);
+        assert!(fee_ppm(s.trend, 500, 500) > fee_ppm(0.0, 500, 500) + 3_000);
+    }
+
+    #[test]
+    fn noise_alone_charges_no_trend() {
+        // Random-looking +/-5% days with no real direction: no trend fee.
+        let mut c: Vec<NanoUsd> = vec![1_000_000_000];
+        let mut x: u64 = 7;
+        for _ in 0..90 {
+            x = x * 16807 % 2_147_483_647;
+            let up = x % 2 == 0;
+            let p = *c.last().unwrap() as f64 * if up { 1.05 } else { 1.0 / 1.05 };
+            c.push(p as NanoUsd);
+        }
+        assert_eq!(stats(&c).trend, 0.0);
     }
 
     #[test]

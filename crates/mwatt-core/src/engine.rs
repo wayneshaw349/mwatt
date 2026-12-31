@@ -283,22 +283,24 @@ impl Engine {
         }
         let kwh = self.kwh_today.ok_or(Error::NoKwhPrice)?;
         let (term_hours, _) = self.term_and_trend();
-        let fee = self.current_fee_ppm();
+        // The formula is the minimum; each miner quotes his own fee on top of it.
+        let floor = self.current_fee_ppm();
         let user_lock = kas_for_units(units, kwh, self.kas_oracle.price);
         let miner_lock = user_lock / 2;
+        // Cheapest quote first, among miners with enough backing left.
+        let mut candidates: Vec<usize> = (0..self.offers.len())
+            .filter(|&i| {
+                let o = &self.offers[i];
+                o.locked >= miner_lock && o.max_units >= units
+            })
+            .collect();
+        candidates.sort_by_key(|&i| (self.offers[i].min_fee_ppm.max(floor), self.offers[i].id));
+        let oi = *candidates.first().ok_or(Error::NoBacking)?;
+        let fee = self.offers[oi].min_fee_ppm.max(floor);
         let fee_kas = apply_ppm(user_lock, fee);
         if self.balance(holder) < user_lock + fee_kas {
             return Err(Error::InsufficientKas);
         }
-        // Cheapest acceptable offer first.
-        let mut candidates: Vec<usize> = (0..self.offers.len())
-            .filter(|&i| {
-                let o = &self.offers[i];
-                o.min_fee_ppm <= fee && o.locked >= miner_lock && o.max_units >= units
-            })
-            .collect();
-        candidates.sort_by_key(|&i| (self.offers[i].min_fee_ppm, self.offers[i].id));
-        let oi = *candidates.first().ok_or(Error::NoBacking)?;
 
         self.debit(holder, user_lock + fee_kas)?;
         let (miner, offer_id) = {
