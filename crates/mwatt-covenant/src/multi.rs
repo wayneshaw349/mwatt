@@ -26,6 +26,10 @@
 //! early redeemer gets the same `min(owed, pro-rata share)`, so no one is paid ahead of others.
 //! The miner's remainder still goes out with the last redemption.
 //!
+//! **Miner sweep** (path 2, after the term, term-end oracle price): the miner takes everything
+//! above `owed(outstanding)`; the vault continues unchanged holding exactly that, so holders who
+//! have not redeemed yet lose nothing. Early close is refused once the term has ended.
+//!
 //! On-chain-enforced minting comes in a later version; for now wallets check at mint that the
 //! vault's `T` and `outstanding` match the tokens created with it.
 
@@ -35,6 +39,9 @@ use kaspa_txscript::script_builder::{ScriptBuilder, ScriptBuilderError};
 use kaspa_txscript::{
     pay_to_script_hash_script, pay_to_script_hash_signature_script, serialize_i64,
 };
+
+/// Path selector: miner sweep after the term (see module docs).
+pub const PATH_SWEEP: i64 = 2;
 
 /// push32 T + push8 outstanding.
 pub const HEADER_LEN: usize = 1 + 32 + 1 + 8;
@@ -82,7 +89,98 @@ fn rest_with_len(
         .add_i64(0)?
         .add_op(OpNumEqualVerify)?;
     b.add_op(OpToAltStack)?.add_op(OpToAltStack)?; // alt: O T
-                                                   // The transaction may not predate the price.
+    b.add_op(OpDup)?.add_i64(PATH_SWEEP)?.add_op(OpNumEqual)?;
+    b.add_op(OpIf)?;
+    // ===== Sweep (path 2): after the term, the miner takes everything above what the remaining
+    //       holders are owed at the term-end price. The vault continues unchanged with exactly
+    //       that amount, so holders who have not redeemed yet lose nothing. =====
+    b.add_op(OpDrop)?;
+    b.add_i64(n)?
+        .add_op(OpPick)?
+        .add_i64(t.ends_at)?
+        .add_op(OpNumEqualVerify)?;
+    b.add_i64(n)?
+        .add_op(OpPick)?
+        .add_op(OpCheckLockTimeVerify)?;
+    b.add_i64(n + 1)?
+        .add_op(OpPick)?
+        .add_i64(8)?
+        .add_op(OpNum2Bin)?;
+    b.add_i64(n + 1)?
+        .add_op(OpPick)?
+        .add_i64(8)?
+        .add_op(OpNum2Bin)?;
+    b.add_op(OpCat)?.add_op(OpBlake2b)?;
+    crate::oracle_threshold_check(&mut b, &t.oracle_keys, t.oracle_threshold)?;
+    crate::drop_n(&mut b, n)?;
+    b.add_op(OpFromAltStack)?.add_op(OpFromAltStack)?; // P D T O
+                                                       //   No M-watt in this transaction; one vault output only.
+    b.add_i64(1)?
+        .add_op(OpPick)?
+        .add_op(OpCovInputCount)?
+        .add_i64(0)?
+        .add_op(OpNumEqualVerify)?;
+    b.add_op(OpTxInputIndex)?
+        .add_op(OpInputCovenantId)?
+        .add_op(OpCovOutputCount)?
+        .add_i64(1)?
+        .add_op(OpNumEqualVerify)?;
+    //   keep = owed(O) = (P/1000) * (O * kwh / 1000) / 1000
+    b.add_i64(3)?.add_op(OpPick)?.add_i64(1000)?.add_op(OpDiv)?;
+    b.add_i64(1)?
+        .add_op(OpPick)?
+        .add_i64(t.kwh_micro_usd)?
+        .add_op(OpMul)?
+        .add_i64(1000)?
+        .add_op(OpDiv)?;
+    b.add_op(OpMul)?.add_i64(1000)?.add_op(OpDiv)?;
+    //   x = vault - keep - FEE_MAX > 0
+    b.add_op(OpTxInputIndex)?
+        .add_op(OpTxInputAmount)?
+        .add_i64(1)?
+        .add_op(OpPick)?
+        .add_op(OpSub)?;
+    b.add_i64(t.fee_max)?.add_op(OpSub)?;
+    b.add_op(OpDup)?
+        .add_i64(0)?
+        .add_op(OpGreaterThan)?
+        .add_op(OpVerify)?;
+    //   output 0: this vault again (same script, same units outstanding), holding >= keep
+    b.add_i64(0)?
+        .add_op(OpTxOutputSpk)?
+        .add_op(OpTxInputIndex)?
+        .add_op(OpTxInputSpk)?
+        .add_op(OpEqualVerify)?;
+    b.add_i64(0)?
+        .add_op(OpOutputCovenantId)?
+        .add_op(OpTxInputIndex)?
+        .add_op(OpInputCovenantId)?
+        .add_op(OpEqualVerify)?;
+    b.add_i64(0)?
+        .add_op(OpOutputAuthorizingInput)?
+        .add_i64(0)?
+        .add_op(OpNumEqualVerify)?;
+    b.add_i64(1)?
+        .add_op(OpPick)?
+        .add_i64(0)?
+        .add_op(OpTxOutputAmount)?
+        .add_op(OpLessThanOrEqual)?
+        .add_op(OpVerify)?;
+    //   output 1: the miner, >= x
+    b.add_i64(1)?
+        .add_op(OpTxOutputSpk)?
+        .add_data(&spk_bytes(&t.miner_spk))?
+        .add_op(OpEqualVerify)?;
+    b.add_i64(1)?
+        .add_op(OpTxOutputAmount)?
+        .add_op(OpLessThanOrEqual)?
+        .add_op(OpVerify)?;
+    b.add_op(Op2Drop)?
+        .add_op(Op2Drop)?
+        .add_op(OpDrop)?
+        .add_op(OpTrue)?;
+    b.add_op(OpElse)?;
+    // The transaction may not predate the price.
     b.add_i64(n + 1)?
         .add_op(OpPick)?
         .add_op(OpCheckLockTimeVerify)?;
@@ -146,6 +244,12 @@ fn rest_with_len(
         .add_op(OpPick)?
         .add_i64(t.opened_at)?
         .add_op(OpGreaterThanOrEqual)?
+        .add_op(OpVerify)?;
+    //   Only before the term ends (after it, the term-end price applies).
+    b.add_i64(n)?
+        .add_op(OpPick)?
+        .add_i64(t.ends_at)?
+        .add_op(OpLessThan)?
         .add_op(OpVerify)?;
     //   owed_all = (P/1000) * (O * kwh / 1000) / 1000, with O read from our own header.
     b.add_i64(n + 1)?
@@ -325,6 +429,7 @@ fn rest_with_len(
         .add_op(Op2Drop)?
         .add_op(OpDrop)?
         .add_op(OpTrue)?;
+    b.add_op(OpEndIf)?;
     Ok(b.drain())
 }
 

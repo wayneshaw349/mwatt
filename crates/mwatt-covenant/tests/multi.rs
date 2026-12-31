@@ -660,3 +660,139 @@ fn early_close_still_pays_holders_fairly() {
     )
     .is_err());
 }
+
+/// Miner sweep: vault (outstanding, amount) -> output 0 vault again with `keep`, output 1 miner `x`.
+fn sweep(
+    w: &W,
+    outstanding: i64,
+    amount: u64,
+    p: i64,
+    d: i64,
+    keep: u64,
+    x: u64,
+) -> Result<(), String> {
+    let tlen = redeem_len();
+    let v_spk = vault_spk(&T_ID, outstanding, &w.terms, tlen);
+    let utxo = UtxoEntry::new(
+        amount,
+        v_spk.clone(),
+        0,
+        false,
+        Some(Hash::from_bytes(V_ID)),
+    );
+    let mut out0 = TransactionOutput::new(keep, v_spk);
+    out0.covenant = Some(CovenantBinding::new(0, Hash::from_bytes(V_ID)));
+    let outputs = vec![out0, TransactionOutput::new(x, w.terms.miner_spk.clone())];
+    let m = Message::from_digest(oracle_message(p, d));
+    let secp = Secp256k1::new();
+    let sigs = [
+        Some(secp.sign_schnorr_no_aux_rand(&m, &w.oracles[0]).serialize()),
+        Some(secp.sign_schnorr_no_aux_rand(&m, &w.oracles[1]).serialize()),
+    ];
+    let input = TransactionInput::new(
+        TransactionOutpoint::new(Default::default(), 0),
+        redeem_signature_script(
+            vault_redeem(&T_ID, outstanding, &w.terms, tlen),
+            p,
+            d,
+            &sigs,
+            PATH_SWEEP,
+        ),
+        0,
+        4,
+    );
+    let tx = Transaction::new(
+        1,
+        vec![input.clone()],
+        outputs,
+        d as u64,
+        Default::default(),
+        0,
+        vec![],
+    );
+    let ptx = PopulatedTransaction::new(&tx, vec![utxo.clone()]);
+    let cov = CovenantsContext::from_tx(&ptx).map_err(|e| e.to_string())?;
+    let cache = Cache::new(10);
+    let reused = SigHashReusedValuesUnsync::new();
+    TxScriptEngine::from_transaction_input(
+        &ptx,
+        &input,
+        0,
+        &utxo,
+        EngineCtx::new(&cache)
+            .with_reused(&reused)
+            .with_covenants_ctx(&cov),
+        Default::default(),
+    )
+    .execute()
+    .map_err(|e| e.to_string())
+}
+
+#[test]
+fn miner_sweeps_after_the_term_and_late_holders_still_get_paid() {
+    let w = world();
+    let bob = key(2);
+    let p = price(0.0221);
+    let d = w.terms.ends_at;
+    let v = vault_amount(&w);
+    // 70 M-watt still out at term end. The miner takes everything above what they are owed.
+    let keep = owed_for(70_000, w.terms.kwh_micro_usd, p) as u64;
+    let x = v - keep - w.terms.fee_max as u64;
+    assert_eq!(sweep(&w, 70_000, v, p, d, keep, x), Ok(()));
+    // Bob redeems his 70 later from the swept vault and is paid in full.
+    let r = redeem(
+        &w,
+        70_000,
+        keep,
+        &[(&bob, 70_000)],
+        p,
+        d,
+        d as u64,
+        keep,
+        Second::Miner(w.terms.miner_spk.clone(), 0),
+        false,
+    );
+    assert_eq!(r, Ok(()));
+}
+
+#[test]
+fn sweep_cannot_take_holders_kas_or_run_early_or_twice() {
+    let w = world();
+    let p = price(0.0221);
+    let d = w.terms.ends_at;
+    let v = vault_amount(&w);
+    let keep = owed_for(70_000, w.terms.kwh_micro_usd, p) as u64;
+    let x = v - keep - w.terms.fee_max as u64;
+    // Leaving the holders 1 sompi short.
+    assert!(sweep(&w, 70_000, v, p, d, keep - 1, x + 1).is_err());
+    // Before the term ends.
+    assert!(sweep(&w, 70_000, v, p, d - 1, keep, x).is_err());
+    // A second sweep of an already-swept vault has nothing to take.
+    assert!(sweep(&w, 70_000, keep, p, d, keep, 1).is_err());
+}
+
+#[test]
+fn early_close_is_refused_after_the_term() {
+    let w = world();
+    let alice = key(1);
+    let v0 = vault_amount(&w);
+    // A dip just after the term ended must not change what holders get.
+    let p = price(0.0164);
+    let d = w.terms.ends_at + 100;
+    let pay = owed_for(30_000, w.terms.kwh_micro_usd, p) as u64;
+    let left = v0 - pay - w.terms.fee_max as u64;
+    assert!(redeem_x(
+        &w,
+        100_000,
+        v0,
+        &[(&alice, 30_000)],
+        p,
+        d,
+        d as u64,
+        pay,
+        Second::Vault(70_000, left),
+        false,
+        Some((p, d, B_ID))
+    )
+    .is_err());
+}

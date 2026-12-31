@@ -181,7 +181,13 @@ that `T` and `outstanding` match the tokens created), and a miner sweep for unit
 price (the beacon is the transaction's last input, spent and recreated) when that price shows the
 whole vault backed at or below 110%: `vault x 100 <= owed(O) x 110`, and `D >= OPENED_AT`. Each
 early redeemer gets `min(owed(B), vault x B / O)`, so no one is paid ahead of the others; the
-miner's remainder still leaves with the last redemption.
+miner's remainder still leaves with the last redemption. Early close requires `D < ENDS_AT`
+(after the term, the term-end price applies to everyone).
+
+**Miner sweep (path 2).** After the term (term-end oracle price, `D == ENDS_AT`), with no M-watt
+inputs: output 0 is the vault again (same script and units outstanding) holding at least
+`keep = owed(O)`, output 1 pays the miner at least `vault - keep - FEE_MAX` (> 0). Holders who
+have not redeemed lose nothing; a second sweep finds nothing to take.
 
 ## 11d. Pool covenant v1 (`mwatt-covenant::pool`)
 
@@ -234,5 +240,6 @@ and CAISO sites. Until then: the covenants accept a threshold of independent ora
 - **Data terms:** PJM's Data Miner terms forbid redistribution without PJM membership, so PJM is not
   used. Confirm the current terms of NYISO, ERCOT and CAISO before any launch.
 - Covenants (KIP-17), proof verification (KIP-16) and covenant IDs (KIP-20) are live since the Toccata hard fork (June 2026). The vault covenant is in `mwatt-covenant`; zkTLS grid-price proofs and mining proofs wait for a sound proof verifier: BN254 (Groth16) was declared insecure in December 2026 and `OP_ZKPRECOMPILE` is deprecated for new scripts.
+- Holders who never redeem leave their `owed` in the vault indefinitely (no deadline yet).
 - Pool receipts are not transferable yet (withdraw and re-add instead).
 - The command-line tool will be added once testnet covenant support allows real transactions.
