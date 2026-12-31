@@ -347,32 +347,44 @@ fn address_of(k: &Keypair) -> Address {
 async fn connect(o: &Opts) -> KaspaRpcClient {
     let net = NetworkId::with_suffix(NetworkType::Testnet, o.net);
     if o.rpc == "public" {
-        // A community public node, picked by the Kaspa resolver for this testnet.
-        let c = KaspaRpcClient::new(
-            WrpcEncoding::Borsh,
-            None,
-            Some(kaspa_wrpc_client::Resolver::default()),
-            Some(net),
-            None,
-        )
-        .unwrap_or_else(|e| die(&format!("resolver: {e}")));
-        let opts = ConnectOptions {
-            block_async_connect: true,
-            strategy: ConnectStrategy::Fallback,
-            url: None,
-            connect_timeout: Some(std::time::Duration::from_secs(20)),
-            retry_interval: None,
-        };
-        c.connect(Some(opts)).await.unwrap_or_else(|e| {
-            die(&format!(
-                "cannot reach a public testnet-{} node ({e}); try again, or run your own node",
-                o.net
-            ))
-        });
-        if let Some(u) = c.url() {
-            eprintln!("(using public node {u})");
+        // A community public node over a secure (wss) connection, picked by the Kaspa resolver.
+        let mut last_err = String::new();
+        for attempt in 1..=3 {
+            let resolver = kaspa_wrpc_client::Resolver::new(None, true);
+            let c = match KaspaRpcClient::new(
+                WrpcEncoding::Borsh,
+                None,
+                Some(resolver),
+                Some(net),
+                None,
+            ) {
+                Ok(c) => c,
+                Err(e) => die(&format!("resolver: {e}")),
+            };
+            let opts = ConnectOptions {
+                block_async_connect: true,
+                strategy: ConnectStrategy::Fallback,
+                url: None,
+                connect_timeout: Some(std::time::Duration::from_secs(20)),
+                retry_interval: None,
+            };
+            match c.connect(Some(opts)).await {
+                Ok(_) => {
+                    if let Some(u) = c.url() {
+                        eprintln!("(using public node {u})");
+                    }
+                    return c;
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    eprintln!("(public node attempt {attempt} failed: {last_err})");
+                }
+            }
         }
-        return c;
+        die(&format!(
+            "cannot reach a public testnet-{} node ({last_err}). Try again later, or give one directly: --rpc wss://<node>/...",
+            o.net
+        ));
     }
     let c = KaspaRpcClient::new(WrpcEncoding::Borsh, Some(&o.rpc), None, Some(net), None)
         .unwrap_or_else(|e| die(&format!("bad rpc url: {e}")));
