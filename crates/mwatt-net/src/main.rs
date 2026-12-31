@@ -19,6 +19,8 @@
 //!   mwatt-net mint <mwatt> <kwh> <kas>  mint a vault + your M-watt (supply proof checked first)
 //!   mwatt-net transfer <address> <mwatt> send M-watt; usage fee goes into your fee box
 //!   mwatt-net redeem <kas_usd>          after the term: cash your M-watt into KAS (oracles sign the price)
+//!   mwatt-net pool-create <mwatt> <kas> open a trading pool; your receipt holds all its shares
+//!   mwatt-net buy <kas> | sell          swap against the pool (0.3% fee stays in the pool)
 //!
 //! Options: --rpc ws://127.0.0.1:17210 (your node's wRPC Borsh port), --net 10 | 12 (testnet).
 
@@ -195,6 +197,129 @@ fn f64_arg(o: &Opts, i: usize, what: &str) -> f64 {
         .get(i)
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(|| die(what))
+}
+
+fn my_token_terms(k: &Keypair) -> mwatt_covenant::token::TokenTerms {
+    mwatt_covenant::token::TokenTerms {
+        miner_key: cov::xonly(k),
+        fee_per_transfer: need("fee_per_transfer").parse().unwrap(),
+    }
+}
+fn my_token(k: &Keypair, terms: &mwatt_covenant::token::TokenTerms) -> (cov::Utxo, i64) {
+    let held: i64 = need("token_units").parse().unwrap();
+    let u = (
+        TransactionOutpoint::new(
+            hash_of(&need("token_tx")),
+            need("token_index").parse().unwrap(),
+        ),
+        UtxoEntry::new(
+            need("token_kas").parse().unwrap(),
+            mwatt_covenant::token::token_spk_with(
+                &cov::xonly(k),
+                held,
+                mwatt_covenant::token::KIND_KEY,
+                terms,
+            ),
+            0,
+            false,
+            Some(hash_of(&need("token_id"))),
+        ),
+    );
+    (u, held)
+}
+fn my_feebox(k: &Keypair) -> cov::Utxo {
+    (
+        TransactionOutpoint::new(
+            hash_of(&need("feebox_tx")),
+            need("feebox_index").parse().unwrap(),
+        ),
+        UtxoEntry::new(
+            need("feebox_kas").parse().unwrap(),
+            mwatt_covenant::feebox::feebox_spk(&cov::xonly(k)),
+            0,
+            false,
+            None,
+        ),
+    )
+}
+fn save_feebox(
+    tx: &kaspa_consensus_core::tx::Transaction,
+    id: kaspa_hashes::Hash,
+) -> Vec<(&'static str, String)> {
+    let last = tx.outputs.len() - 1;
+    vec![
+        ("feebox_tx", hex::encode(id.as_bytes())),
+        ("feebox_index", last.to_string()),
+        ("feebox_kas", tx.outputs[last].value.to_string()),
+    ]
+}
+fn load_pool(terms: &mwatt_covenant::token::TokenTerms) -> cov::PoolState {
+    let tid = hash_of(&need("token_id"));
+    let pid = hash_of(&need("pool_id"));
+    let x: i64 = need("pool_x").parse().unwrap();
+    let y: i64 = need("pool_y").parse().unwrap();
+    let shares: i64 = need("pool_shares").parse().unwrap();
+    cov::PoolState {
+        pool_utxo: (
+            TransactionOutpoint::new(
+                hash_of(&need("pool_tx")),
+                need("pool_index").parse().unwrap(),
+            ),
+            UtxoEntry::new(
+                x as u64,
+                mwatt_covenant::pool::pool_spk(
+                    &tid.as_bytes(),
+                    mwatt_covenant::token::redeem_len(),
+                    shares,
+                ),
+                0,
+                false,
+                Some(pid),
+            ),
+        ),
+        token_utxo: (
+            TransactionOutpoint::new(
+                hash_of(&need("ptok_tx")),
+                need("ptok_index").parse().unwrap(),
+            ),
+            UtxoEntry::new(
+                need("ptok_kas").parse().unwrap(),
+                mwatt_covenant::token::token_spk_with(
+                    &pid.as_bytes(),
+                    y,
+                    mwatt_covenant::token::KIND_COVENANT,
+                    terms,
+                ),
+                0,
+                false,
+                Some(tid),
+            ),
+        ),
+        x,
+        y,
+        shares,
+        token_id: tid.as_bytes(),
+        pool_id: pid.as_bytes(),
+    }
+}
+fn save_pool(p: &cov::PoolState) -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "pool_tx",
+            hex::encode(p.pool_utxo.0.transaction_id.as_bytes()),
+        ),
+        ("pool_index", p.pool_utxo.0.index.to_string()),
+        ("pool_x", p.x.to_string()),
+        ("pool_y", p.y.to_string()),
+        ("pool_shares", p.shares.to_string()),
+        ("pool_id", hex::encode(p.pool_id)),
+        (
+            "ptok_tx",
+            hex::encode(p.token_utxo.0.transaction_id.as_bytes()),
+        ),
+        ("ptok_index", p.token_utxo.0.index.to_string()),
+        ("ptok_kas", p.token_utxo.1.amount.to_string()),
+    ]
 }
 
 fn price_arg(o: &Opts, i: usize) -> i64 {
@@ -831,6 +956,88 @@ async fn main() {
                 println!("last units redeemed - the miner received the remainder");
             }
         }
+        Some("pool-create") => {
+            let mwatt = f64_arg(&o, 1, "pool-create <mwatt> <kas>   e.g. pool-create 50 90");
+            let kas_amt = f64_arg(&o, 2, "pool-create <mwatt> <kas>");
+            let k = load_key();
+            let terms = my_token_terms(&k);
+            let (tok, held) = my_token(&k, &terms);
+            let c = connect(&o).await;
+            let u = utxos_of(&c, &address_of(&k)).await;
+            let y = (mwatt * 1000.0).round() as i64;
+            let (tx, _, pl) = cov::build_pool_create(
+                &k,
+                &u,
+                &tok,
+                held,
+                &terms,
+                y,
+                (kas_amt * 1e8).round() as u64,
+                &my_feebox(&k),
+            )
+            .unwrap_or_else(|e| die(&e));
+            let id = c
+                .submit_transaction(RpcTransaction::from(&tx), false)
+                .await
+                .unwrap_or_else(|e| die(&format!("node refused: {e}")));
+            let mut st = save_pool(&pl);
+            st.extend(save_feebox(&tx, id));
+            st.push(("token_units", (held - y).to_string()));
+            if held > y {
+                st.push(("token_tx", hex::encode(id.as_bytes())));
+                st.push(("token_index", "1".into()));
+                st.push(("token_kas", tx.outputs[1].value.to_string()));
+            }
+            st.push(("receipt_tx", hex::encode(id.as_bytes())));
+            st.push(("receipt_index", (pl.pool_utxo.0.index + 1).to_string()));
+            state_set(&st);
+            println!("pool created: {mwatt} M-watt + {kas_amt} KAS, your receipt holds all {} shares - tx {id}", cov::POOL_SHARES);
+        }
+        Some("buy") | Some("sell") => {
+            let is_buy = o.args[0] == "buy";
+            let k = load_key();
+            let terms = my_token_terms(&k);
+            let pl = load_pool(&terms);
+            let c = connect(&o).await;
+            let u = utxos_of(&c, &address_of(&k)).await;
+            let (tx, _, pl2) = if is_buy {
+                let kas_amt = f64_arg(&o, 1, "buy <kas>");
+                if need("token_units").parse::<i64>().unwrap() > 0 {
+                    die("this tool tracks one M-watt UTXO: sell or transfer what you hold before buying more");
+                }
+                cov::build_swap(&k, &u, &pl, &terms, Some((kas_amt * 1e8).round() as i64), None, &my_feebox(&k))
+            } else {
+                let (tok, held) = my_token(&k, &terms);
+                if held <= 0 {
+                    die("you hold no M-watt here");
+                }
+                cov::build_swap(&k, &u, &pl, &terms, None, Some((&tok, held, held)), &my_feebox(&k))
+            }
+            .unwrap_or_else(|e| die(&e));
+            let id = c
+                .submit_transaction(RpcTransaction::from(&tx), false)
+                .await
+                .unwrap_or_else(|e| die(&format!("node refused: {e}")));
+            let mut st = save_pool(&pl2);
+            st.extend(save_feebox(&tx, id));
+            if is_buy {
+                let got = pl.y - pl2.y;
+                st.push(("token_units", got.to_string()));
+                st.push(("token_tx", hex::encode(id.as_bytes())));
+                st.push(("token_index", "1".into()));
+                st.push(("token_kas", tx.outputs[1].value.to_string()));
+                println!("bought {:.3} M-watt - tx {id}", got as f64 / 1000.0);
+            } else {
+                st.push(("token_units", "0".into()));
+                println!("sold for {:.4} KAS - tx {id}", (pl.x - pl2.x) as f64 / 1e8);
+            }
+            state_set(&st);
+            println!(
+                "pool now {:.3} M-watt / {:.4} KAS",
+                pl2.y as f64 / 1000.0,
+                pl2.x as f64 / 1e8
+            );
+        }
         Some("budgets") => {
             println!("Compute budget declared per covenant input = 2 + 10 x signatures checked");
             println!(
@@ -853,6 +1060,7 @@ async fn main() {
             println!("  keygen | address | status | balance | send <address> <kas> | budgets");
             println!("  oracles-keygen | beacon-create <kas_usd> | beacon-update <kas_usd> | beacon-show");
             println!("  feebox-create | mint <mwatt> <kwh_usd> <kas_usd> | transfer <kaspatest:address> <mwatt> | redeem <kas_usd>");
+            println!("  pool-create <mwatt> <kas> | buy <kas> | sell");
             println!("  options: --rpc ws://127.0.0.1:17210   --net 10|12   --fee <sompi>   --term <minutes> (mint; default 1440)");
         }
     }

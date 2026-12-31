@@ -81,6 +81,8 @@ submits them. Testnet only: its key file holds testnet coins and is never printe
    On testnet add `--term 10` to `mint` for a 10-minute term instead of 24 hours.
 8. After the term: `... -- redeem 0.024` (3 of 5 oracles sign the KAS price for the term end; you
    get your kWh value in KAS, and the vault stays open for other holders or pays the miner the rest).
+9. Pool: `... -- pool-create 50 90` (50 M-watt + 90 KAS; your receipt holds all shares),
+   `... -- buy 9` (KAS in, M-watt out), `... -- sell` (sells the M-watt UTXO you hold).
 
 Every covenant transaction `mwatt-net` builds is first run through rusty-kaspa's script engine
 under the real compute-budget limits in its tests, so the node should see only valid spends.

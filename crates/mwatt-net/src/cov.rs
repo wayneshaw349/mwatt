@@ -729,6 +729,404 @@ pub fn build_redeem(
     Ok((tx, entries, pay))
 }
 
+// ======================= trading pool: create, buy, sell =======================
+
+use kaspa_consensus_core::hashing::covenant_id::covenant_id;
+use mwatt_covenant::pool;
+use mwatt_covenant::token::KIND_COVENANT;
+
+/// Liquidity shares the pool starts with (all given to the creator's receipt).
+pub const POOL_SHARES: i64 = 1_000_000;
+
+/// The pool as it stands.
+#[derive(Clone)]
+pub struct PoolState {
+    pub pool_utxo: Utxo,  // KAS reserve x, covenant id P
+    pub token_utxo: Utxo, // the pool's M-watt, y units, owner P (kind 2)
+    pub x: i64,
+    pub y: i64,
+    pub shares: i64,
+    pub token_id: [u8; 32],
+    pub pool_id: [u8; 32],
+}
+
+fn bind(mut o: TransactionOutput, auth: u16, id: Hash) -> TransactionOutput {
+    o.covenant = Some(CovenantBinding::new(auth, id));
+    o
+}
+
+fn sign_input(mtx: &MutableTransaction<Transaction>, i: usize, k: &Keypair) -> Vec<u8> {
+    let reused = SigHashReusedValuesUnsync::new();
+    let h = calc_schnorr_signature_hash(&mtx.as_verifiable(), i, SIG_HASH_ALL, &reused);
+    let mut s = Secp256k1::new()
+        .sign_schnorr_no_aux_rand(&Message::from_digest(h.as_bytes()), k)
+        .serialize()
+        .to_vec();
+    s.push(SIG_HASH_ALL.to_u8());
+    s
+}
+
+/// Create a pool holding `y` of `k`'s M-watt units and `x` sompi, with a receipt for all
+/// `POOL_SHARES` to `k`. Inputs: 0 a plain coin (authorizes the pool's covenant genesis),
+/// 1 `k`'s token, 2.. plain coins, last the fee box.
+/// Outputs: 0 pool's M-watt, [1 `k`'s change token], pool, receipt, KAS change, fee box.
+#[allow(clippy::too_many_arguments)]
+pub fn build_pool_create(
+    k: &Keypair,
+    utxos: &[Utxo],
+    token: &Utxo,
+    held: i64,
+    token_terms: &TokenTerms,
+    y: i64,
+    x: u64,
+    feebox_utxo: &Utxo,
+) -> Result<(Transaction, Vec<UtxoEntry>, PoolState), String> {
+    if y <= 0 || y > held {
+        return Err("bad M-watt amount".into());
+    }
+    let tid = token.1.covenant_id.ok_or("not M-watt")?;
+    let t_bytes = tid.as_bytes();
+    let me_key = xonly(k);
+    let me = pay_to_address_script(&address_of(k));
+    let change_units = held - y;
+    let usage = usage_fee(y, token_terms) as u64; // the pool gains y
+    let pool_spk = pool::pool_spk(&t_bytes, redeem_len(), POOL_SHARES);
+    let rcpt_spk = pool::receipt_spk(POOL_SHARES, &me_key);
+    let t_redeem = token_redeem_with(&me_key, held, KIND_KEY, token_terms);
+    let box_sig = pay_to_script_hash_signature_script(
+        feebox::feebox_redeem(&token_terms.miner_key),
+        feebox::deposit_pushes(),
+    )
+    .unwrap();
+    let mut state: Option<PoolState> = None;
+    let (tx, entries) = with_fee(|fee| {
+        let extra = if change_units > 0 { TOKEN_DUST } else { 0 };
+        let need = x + TOKEN_DUST + extra + usage + fee;
+        let (picked, total) = pick(utxos, need)?;
+        let first = picked[0].0;
+        // Output layout, then the pool's id P from its genesis outputs.
+        let tok_n = if change_units > 0 { 2 } else { 1 };
+        let pool_i = tok_n as u32;
+        let pool_out = TransactionOutput::new(x, pool_spk.clone());
+        let rcpt_out = TransactionOutput::new(TOKEN_DUST, rcpt_spk.clone());
+        let p_id = covenant_id(
+            first,
+            [(pool_i, &pool_out), (pool_i + 1, &rcpt_out)].into_iter(),
+        );
+        let p_bytes = p_id.as_bytes();
+        let a = (&p_bytes, y, KIND_COVENANT);
+        let b = (change_units > 0).then_some((&me_key, change_units, KIND_KEY));
+        let mut outputs = vec![bind(
+            TransactionOutput::new(
+                token.1.amount,
+                token_spk_with(&p_bytes, y, KIND_COVENANT, token_terms),
+            ),
+            1,
+            tid,
+        )];
+        if change_units > 0 {
+            outputs.push(bind(
+                TransactionOutput::new(
+                    TOKEN_DUST,
+                    token_spk_with(&me_key, change_units, KIND_KEY, token_terms),
+                ),
+                1,
+                tid,
+            ));
+        }
+        outputs.push(pool_out.clone());
+        outputs.push(rcpt_out.clone());
+        if total > need {
+            outputs.push(TransactionOutput::new(total - need, me.clone()));
+        }
+        outputs.push(TransactionOutput::new(
+            feebox_utxo.1.amount + usage,
+            feebox_utxo.1.script_public_key.clone(),
+        ));
+        let t_budget = exec::budget(
+            &pay_to_script_hash_signature_script(
+                t_redeem.clone(),
+                transfer_pushes(&[0u8; 65], a, b),
+            )
+            .unwrap(),
+        );
+        let mut inputs = vec![TransactionInput::new_with_compute_budget(
+            first,
+            vec![],
+            0,
+            exec::budget(&p2pk_placeholder()),
+        )];
+        inputs.push(TransactionInput::new_with_compute_budget(
+            token.0,
+            vec![],
+            0,
+            t_budget,
+        ));
+        for (op, _) in &picked[1..] {
+            inputs.push(TransactionInput::new_with_compute_budget(
+                *op,
+                vec![],
+                0,
+                exec::budget(&p2pk_placeholder()),
+            ));
+        }
+        inputs.push(TransactionInput::new_with_compute_budget(
+            feebox_utxo.0,
+            box_sig.clone(),
+            0,
+            exec::budget(&box_sig),
+        ));
+        let mut tx = Transaction::new(
+            TX_VERSION_TOCCATA,
+            inputs,
+            outputs,
+            0,
+            SUBNETWORK_ID_NATIVE,
+            0,
+            vec![],
+        );
+        tx.populate_genesis_covenants(&[GenesisCovenantGroup::new(0, vec![pool_i, pool_i + 1])])
+            .map_err(|e| format!("{e:?}"))?;
+        let mut entries = vec![picked[0].1.clone(), token.1.clone()];
+        entries.extend(picked[1..].iter().map(|u| u.1.clone()));
+        entries.push(feebox_utxo.1.clone());
+        let mut mtx = MutableTransaction::with_entries(tx, entries.clone());
+        let mut plain_idx = vec![0];
+        plain_idx.extend(2..(2 + picked.len() - 1));
+        sign_p2pk(&mut mtx, k, &plain_idx);
+        let sg = sign_input(&mtx, 1, k);
+        mtx.tx.inputs[1].signature_script =
+            pay_to_script_hash_signature_script(t_redeem.clone(), transfer_pushes(&sg, a, b))
+                .unwrap();
+        mtx.tx.finalize();
+        let id = mtx.tx.id();
+        state = Some(PoolState {
+            pool_utxo: (
+                TransactionOutpoint::new(id, pool_i),
+                UtxoEntry::new(x, pool_spk.clone(), 0, false, Some(p_id)),
+            ),
+            token_utxo: (
+                TransactionOutpoint::new(id, 0),
+                UtxoEntry::new(
+                    token.1.amount,
+                    mtx.tx.outputs[0].script_public_key.clone(),
+                    0,
+                    false,
+                    Some(tid),
+                ),
+            ),
+            x: x as i64,
+            y,
+            shares: POOL_SHARES,
+            token_id: t_bytes,
+            pool_id: p_bytes,
+        });
+        Ok((mtx.tx, entries))
+    })?;
+    Ok((tx, entries, state.unwrap()))
+}
+
+/// Swap against the pool. `buy` = Some(dx sompi) buys M-watt with KAS; otherwise sells `dy`
+/// units of `k`'s token (`my_token`, holding `held`). Returns the transaction and the new pool.
+/// Outputs: 0 pool's M-watt, 1 trader's M-watt (buy) or KAS (sell), 2 pool again,
+/// [3 trader's change token on a partial sell], KAS change, fee box (last).
+#[allow(clippy::too_many_arguments)]
+pub fn build_swap(
+    k: &Keypair,
+    utxos: &[Utxo],
+    pl: &PoolState,
+    token_terms: &TokenTerms,
+    buy: Option<i64>,
+    sell: Option<(&Utxo, i64, i64)>,
+    feebox_utxo: &Utxo,
+) -> Result<(Transaction, Vec<UtxoEntry>, PoolState), String> {
+    let me_key = xonly(k);
+    let me = pay_to_address_script(&address_of(k));
+    let tid = Hash::from_bytes(pl.token_id);
+    let pid = Hash::from_bytes(pl.pool_id);
+    let (x2, y2, trader_units, kas_out) = match (buy, sell) {
+        (Some(dx), None) => {
+            let dy = pool::max_mwatt_out(pl.x, pl.y, dx);
+            if dy <= 0 {
+                return Err("too small to buy anything".into());
+            }
+            (pl.x + dx, pl.y - dy, dy, 0i64)
+        }
+        (None, Some((_, held, dy))) => {
+            if dy <= 0 || dy > held {
+                return Err("bad amount".into());
+            }
+            let dx = pool::max_kas_out(pl.x, pl.y, dy);
+            (pl.x - dx, pl.y + dy, dy, dx)
+        }
+        _ => return Err("buy or sell".into()),
+    };
+    let usage = usage_fee(trader_units, token_terms) as u64; // buyer gains dy, or the pool gains dy
+    let pool_redeem = pool::pool_script(&pl.token_id, redeem_len(), pl.shares);
+    let pool_sig = pay_to_script_hash_signature_script(pool_redeem, pool::swap_pushes()).unwrap();
+    let ptok_redeem = token_redeem_with(&pl.pool_id, pl.y, KIND_COVENANT, token_terms);
+    let a = (&pl.pool_id, y2, KIND_COVENANT);
+    let b_buy = buy.map(|_| (&me_key, trader_units, KIND_KEY));
+    let ptok_sig =
+        pay_to_script_hash_signature_script(ptok_redeem, transfer_pushes(&[], a, b_buy)).unwrap();
+    let box_sig = pay_to_script_hash_signature_script(
+        feebox::feebox_redeem(&token_terms.miner_key),
+        feebox::deposit_pushes(),
+    )
+    .unwrap();
+    let mut new_pool: Option<PoolState> = None;
+    let (tx, entries) = with_fee(|fee| {
+        let sell_change = sell.map(|(_, held, dy)| held - dy).unwrap_or(0);
+        let mut need = usage + fee;
+        if let Some(dx) = buy {
+            need += dx as u64 + TOKEN_DUST;
+        }
+        if sell_change > 0 {
+            need += TOKEN_DUST;
+        }
+        let (picked, total) = pick(utxos, need)?;
+        let mut inputs = vec![
+            TransactionInput::new_with_compute_budget(
+                pl.pool_utxo.0,
+                pool_sig.clone(),
+                0,
+                exec::budget(&pool_sig),
+            ),
+            TransactionInput::new_with_compute_budget(
+                pl.token_utxo.0,
+                ptok_sig.clone(),
+                0,
+                exec::budget(&ptok_sig),
+            ),
+        ];
+        let mut entries = vec![pl.pool_utxo.1.clone(), pl.token_utxo.1.clone()];
+        let my_tok_redeem =
+            sell.map(|(_, held, _)| token_redeem_with(&me_key, held, KIND_KEY, token_terms));
+        if let (Some((t, _, _)), Some(r)) = (sell, &my_tok_redeem) {
+            let budget = exec::budget(
+                &pay_to_script_hash_signature_script(
+                    r.clone(),
+                    transfer_pushes(&[0u8; 65], a, None),
+                )
+                .unwrap(),
+            );
+            inputs.push(TransactionInput::new_with_compute_budget(
+                t.0,
+                vec![],
+                0,
+                budget,
+            ));
+            entries.push(t.1.clone());
+        }
+        let first_plain = inputs.len();
+        for (op, e) in &picked {
+            inputs.push(TransactionInput::new_with_compute_budget(
+                *op,
+                vec![],
+                0,
+                exec::budget(&p2pk_placeholder()),
+            ));
+            entries.push(e.clone());
+        }
+        inputs.push(TransactionInput::new_with_compute_budget(
+            feebox_utxo.0,
+            box_sig.clone(),
+            0,
+            exec::budget(&box_sig),
+        ));
+        entries.push(feebox_utxo.1.clone());
+        let mut outputs = vec![bind(
+            TransactionOutput::new(
+                pl.token_utxo.1.amount,
+                token_spk_with(&pl.pool_id, y2, KIND_COVENANT, token_terms),
+            ),
+            1,
+            tid,
+        )];
+        match buy {
+            Some(_) => outputs.push(bind(
+                TransactionOutput::new(
+                    TOKEN_DUST,
+                    token_spk_with(&me_key, trader_units, KIND_KEY, token_terms),
+                ),
+                1,
+                tid,
+            )),
+            None => outputs.push(TransactionOutput::new(
+                kas_out as u64 + sell.unwrap().0 .1.amount,
+                me.clone(),
+            )),
+        }
+        outputs.push(bind(
+            TransactionOutput::new(x2 as u64, pl.pool_utxo.1.script_public_key.clone()),
+            0,
+            pid,
+        ));
+        if total > need {
+            outputs.push(TransactionOutput::new(total - need, me.clone()));
+        }
+        outputs.push(TransactionOutput::new(
+            feebox_utxo.1.amount + usage,
+            feebox_utxo.1.script_public_key.clone(),
+        ));
+        if sell_change > 0 {
+            return Err(
+                "sell your whole M-watt UTXO for now (partial sells come with the next version)"
+                    .into(),
+            );
+        }
+        let tx = Transaction::new(
+            TX_VERSION_TOCCATA,
+            inputs,
+            outputs,
+            0,
+            SUBNETWORK_ID_NATIVE,
+            0,
+            vec![],
+        );
+        let mut mtx = MutableTransaction::with_entries(tx, entries.clone());
+        let idx: Vec<usize> = (first_plain..first_plain + picked.len()).collect();
+        sign_p2pk(&mut mtx, k, &idx);
+        if let Some(r) = &my_tok_redeem {
+            let sg = sign_input(&mtx, 2, k);
+            mtx.tx.inputs[2].signature_script =
+                pay_to_script_hash_signature_script(r.clone(), transfer_pushes(&sg, a, None))
+                    .unwrap();
+        }
+        mtx.tx.finalize();
+        let id = mtx.tx.id();
+        new_pool = Some(PoolState {
+            pool_utxo: (
+                TransactionOutpoint::new(id, 2),
+                UtxoEntry::new(
+                    x2 as u64,
+                    pl.pool_utxo.1.script_public_key.clone(),
+                    0,
+                    false,
+                    Some(pid),
+                ),
+            ),
+            token_utxo: (
+                TransactionOutpoint::new(id, 0),
+                UtxoEntry::new(
+                    pl.token_utxo.1.amount,
+                    mtx.tx.outputs[0].script_public_key.clone(),
+                    0,
+                    false,
+                    Some(tid),
+                ),
+            ),
+            x: x2,
+            y: y2,
+            shares: pl.shares,
+            token_id: pl.token_id,
+            pool_id: pl.pool_id,
+        });
+        Ok((mtx.tx, entries))
+    })?;
+    Ok((tx, entries, new_pool.unwrap()))
+}
+
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
@@ -894,5 +1292,120 @@ mod lifecycle_tests {
         )
         .unwrap();
         assert!(verify(&t5, &e5).is_err());
+    }
+
+    #[test]
+    fn create_a_pool_then_buy_and_sell() {
+        let me = key(7);
+        let oracles: Vec<[u8; 32]> = (1..=5).map(|i| xonly(&key(40 + i))).collect();
+        let spk = pay_to_address_script(&address_of(&me));
+        let coin = |n: u8, kas: u64| {
+            (
+                TransactionOutpoint::new(Hash::from_bytes([n; 32]), 0),
+                UtxoEntry::new(kas * KAS, spk.clone(), 5, false, None),
+            )
+        };
+        let (t1, _) = build_feebox_create(&me, &[coin(1, 10)]).unwrap();
+        let mut fee_box = (
+            TransactionOutpoint::new(t1.id(), 0),
+            UtxoEntry::new(
+                FEEBOX_START,
+                t1.outputs[0].script_public_key.clone(),
+                6,
+                false,
+                None,
+            ),
+        );
+        let plan = plan_vault(
+            &me, &oracles, [9; 32], 1_000, 0.045, 0.025, 100.0, 1.232, TERM_DAA,
+        );
+        let (t2, _, tid) = build_vault_mint(&me, &[coin(2, 400)], &plan).unwrap();
+        let token = (
+            TransactionOutpoint::new(t2.id(), 1),
+            UtxoEntry::new(
+                TOKEN_DUST,
+                t2.outputs[1].script_public_key.clone(),
+                7,
+                false,
+                Some(Hash::from_bytes(tid)),
+            ),
+        );
+
+        // Create the pool with 50 M-watt and 90 KAS (about the fair price of 1.8 KAS per M-watt).
+        let (t3, e3, pl) = build_pool_create(
+            &me,
+            &[coin(3, 200)],
+            &token,
+            plan.units,
+            &plan.token_terms,
+            50_000,
+            90 * KAS,
+            &fee_box,
+        )
+        .unwrap();
+        assert_eq!(verify(&t3, &e3), Ok(()));
+        let last = t3.outputs.len() - 1;
+        fee_box = (
+            TransactionOutpoint::new(t3.id(), last as u32),
+            UtxoEntry::new(
+                t3.outputs[last].value,
+                t3.outputs[last].script_public_key.clone(),
+                8,
+                false,
+                None,
+            ),
+        );
+
+        // Buy M-watt with 9 KAS.
+        let (t4, e4, pl2) = build_swap(
+            &me,
+            &[coin(4, 50)],
+            &pl,
+            &plan.token_terms,
+            Some(9 * KAS as i64),
+            None,
+            &fee_box,
+        )
+        .unwrap();
+        assert_eq!(verify(&t4, &e4), Ok(()));
+        assert!(pl2.y < pl.y && pl2.x > pl.x);
+        let last = t4.outputs.len() - 1;
+        fee_box = (
+            TransactionOutpoint::new(t4.id(), last as u32),
+            UtxoEntry::new(
+                t4.outputs[last].value,
+                t4.outputs[last].script_public_key.clone(),
+                9,
+                false,
+                None,
+            ),
+        );
+
+        // Sell the M-watt just bought back to the pool.
+        let bought = pl.y - pl2.y;
+        let my_tok = (
+            TransactionOutpoint::new(t4.id(), 1),
+            UtxoEntry::new(
+                TOKEN_DUST,
+                t4.outputs[1].script_public_key.clone(),
+                9,
+                false,
+                Some(Hash::from_bytes(tid)),
+            ),
+        );
+        let (t5, e5, pl3) = build_swap(
+            &me,
+            &[coin(5, 50)],
+            &pl2,
+            &plan.token_terms,
+            None,
+            Some((&my_tok, bought, bought)),
+            &fee_box,
+        )
+        .unwrap();
+        assert_eq!(verify(&t5, &e5), Ok(()));
+        assert_eq!(pl3.y, pl.y);
+        // The round trip leaves the 0.3% fees in the pool.
+        assert!(pl3.x > pl.x);
     }
 }
