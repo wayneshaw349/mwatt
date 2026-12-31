@@ -6,3 +6,6 @@ mwatt-testnet-oracles.key
 mwatt-testnet-beacon.txt
 mwatt-testnet-state.txt
 mwatt-testnet-node.txt
+
+# downloaded price data (local tests only)
+kas_*.json
