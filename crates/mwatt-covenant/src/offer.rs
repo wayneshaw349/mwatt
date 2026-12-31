@@ -11,15 +11,17 @@
 //!   - the miner locks exactly half of what the holders are owed at that price:
 //!     `L = offer in - output k = owed(O) / 2`, and output `k` continues the offer (same script,
 //!     at least 1 KAS);
-//!   - the term fee is at least the miner's quote: `fee >= owed x quote / 1,000,000`;
+//!   - the term fee is at least the miner's quote and at least the oracles' minimum `F` from the
+//!     beacon: `fee >= owed x max(quote, F) / 1,000,000`;
 //!   - output 0 is the vault `0x20 T 0x08 O 0x08 kwh 0x08 ends 0x08 opened 0x08 fee VAULT_BODY`
 //!     (this miner's vault code, paying him) holding at least `owed + L + 92% of fee`.
 //! * **miner** (`sig 1`): the miner spends it as he likes, to raise or lower his quote (spend
 //!   and create a new offer) or to withdraw.
 //!
-//! Wallets pick the cheapest offer; the quote can't be changed under a holder's mint, because
-//! changing it spends the offer the mint refers to. The formula fee is the minimum quote a
-//! wallet accepts (`mwatt_core::fee`); quotes below it are lifted to it.
+//! Wallets pick the cheapest offer (a script can't see other UTXOs, so choosing is the wallet's
+//! job); the quote can't be changed under a holder's mint, because changing it spends the offer
+//! the mint refers to. The minimum is enforced here: oracles publish the formula fee
+//! (`mwatt_core::fee`) as `F` in the beacon, and a quote below it is lifted to it.
 
 use kaspa_consensus_core::tx::ScriptPublicKey;
 use kaspa_txscript::opcodes::codes::*;
@@ -124,6 +126,16 @@ fn body(t: &MultiVaultTerms, token_redeem_len: usize) -> Result<Vec<u8>, ScriptB
             .op(OpBin2Num, 1, 1, "v")?;
         s.pick(name)?.verify(OpNumEqual)?;
     }
+    // The oracles' minimum fee F, from the beacon header; the fee rate is max(quote, F).
+    s.num(BEACON_INPUT)?;
+    s.num(BEACON_INPUT)?
+        .op(OpTxInputScriptSigLen, 1, 1, "len")?
+        .num(bl - 19)?
+        .op(OpSub, 2, 1, "st")?;
+    s.op(OpDup, 1, 2, "st")?.num(8)?.op(OpAdd, 2, 1, "en")?;
+    s.op(OpTxInputScriptSigSubstr, 3, 1, "F")?
+        .op(OpBin2Num, 1, 1, "F")?;
+    s.pick("quote")?.op(OpMax, 2, 1, "rate")?;
     // Term: D <= opened < ends <= D + 24h.
     s.pick("opened")?.pick("D")?.verify(OpGreaterThanOrEqual)?;
     s.pick("ends")?.pick("opened")?.verify(OpGreaterThan)?;
@@ -165,7 +177,7 @@ fn body(t: &MultiVaultTerms, token_redeem_len: usize) -> Result<Vec<u8>, ScriptB
         .pick("owed")?
         .num(1000)?
         .op(OpDiv, 2, 1, "x")?;
-    s.pick("quote")?
+    s.pick("rate")?
         .op(OpMul, 2, 1, "x")?
         .num(1000)?
         .op(OpDiv, 2, 1, "min")?;

@@ -108,6 +108,7 @@ pub fn build_beacon_create(
     oracle_keys: &[[u8; 32]],
     p: i64,
     d: i64,
+    f: i64,
 ) -> Result<(Transaction, Vec<UtxoEntry>, Hash), String> {
     let me = pay_to_address_script(&address_of(k));
     let (tx, entries) = with_fee(|fee| {
@@ -125,7 +126,7 @@ pub fn build_beacon_create(
             .collect();
         let mut outputs = vec![TransactionOutput::new(
             BEACON_KAS,
-            beacon::beacon_spk(oracle_keys, ORACLE_THRESHOLD, p, d),
+            beacon::beacon_spk_f(oracle_keys, ORACLE_THRESHOLD, p, d, f),
         )];
         if total > BEACON_KAS + fee {
             outputs.push(TransactionOutput::new(total - BEACON_KAS - fee, me.clone()));
@@ -162,9 +163,10 @@ pub fn build_beacon_update(
     oracles: &[Keypair],
     signers: &[usize],
     beacon_utxo: &Utxo,
-    old: (i64, i64),
+    old: (i64, i64, i64),
     p: i64,
     d: i64,
+    f: i64,
 ) -> Result<(Transaction, Vec<UtxoEntry>), String> {
     let keys: Vec<[u8; 32]> = oracles.iter().map(xonly).collect();
     let id = beacon_utxo
@@ -172,7 +174,7 @@ pub fn build_beacon_update(
         .covenant_id
         .ok_or("that UTXO is not a covenant")?;
     let secp = Secp256k1::new();
-    let msg = Message::from_digest(oracle_message(p, d));
+    let msg = Message::from_digest(beacon::beacon_message(p, d, f));
     let slots: Vec<Option<[u8; 64]>> = (0..oracles.len())
         .map(|i| {
             signers
@@ -181,8 +183,8 @@ pub fn build_beacon_update(
         })
         .collect();
     let beacon_sig = pay_to_script_hash_signature_script(
-        beacon::beacon_redeem(&keys, ORACLE_THRESHOLD, old.0, old.1),
-        beacon::update_pushes(p, d, &slots),
+        beacon::beacon_redeem_f(&keys, ORACLE_THRESHOLD, old.0, old.1, old.2),
+        beacon::update_pushes_f(p, d, f, &slots),
     )
     .map_err(|e| e.to_string())?;
     let me = pay_to_address_script(&address_of(k));
@@ -204,7 +206,7 @@ pub fn build_beacon_update(
         }));
         let mut new_beacon = TransactionOutput::new(
             beacon_utxo.1.amount,
-            beacon::beacon_spk(&keys, ORACLE_THRESHOLD, p, d),
+            beacon::beacon_spk_f(&keys, ORACLE_THRESHOLD, p, d, f),
         );
         new_beacon.covenant = Some(CovenantBinding::new(0, id));
         let mut outputs = vec![new_beacon];
@@ -281,7 +283,7 @@ mod tests {
             UtxoEntry::new(10 * KAS, spk.clone(), 5, false, None),
         )];
         let (p0, d0) = (4_000_000_000, 1_000);
-        let (tx1, e1, id) = build_beacon_create(&me, &coins, &keys, p0, d0).unwrap();
+        let (tx1, e1, id) = build_beacon_create(&me, &coins, &keys, p0, d0, 0).unwrap();
         assert_eq!(verify(&tx1, &e1), Ok(()));
         // The new beacon and the change, as they would appear after confirmation.
         let beacon_utxo = (
@@ -305,9 +307,10 @@ mod tests {
             &oracles,
             &[0, 2, 4],
             &beacon_utxo,
-            (p0, d0),
+            (p0, d0, 0),
             4_100_000_000,
             1_600,
+            0,
         )
         .unwrap();
         assert_eq!(verify(&tx2, &e2), Ok(()));
@@ -318,9 +321,10 @@ mod tests {
             &oracles,
             &[0, 1],
             &beacon_utxo,
-            (p0, d0),
+            (p0, d0, 0),
             4_100_000_000,
             1_600,
+            0,
         )
         .unwrap();
         assert!(verify(&tx3, &e3).is_err());
@@ -330,9 +334,10 @@ mod tests {
             &oracles,
             &[0, 1, 2],
             &beacon_utxo,
-            (p0, d0),
+            (p0, d0, 0),
             4_100_000_000,
             900,
+            0,
         )
         .unwrap();
         assert!(verify(&tx4, &e4).is_err());
@@ -763,6 +768,7 @@ pub fn build_offer_mint(
     beacon: &Utxo,
     p: i64,
     d: i64,
+    f: i64,
     node_box: &Utxo,
 ) -> Result<(Transaction, Vec<UtxoEntry>, [u8; 32]), String> {
     let nb_sig = pay_to_script_hash_signature_script(
@@ -831,7 +837,7 @@ pub fn build_offer_mint(
         )
         .unwrap();
         let beacon_sig = pay_to_script_hash_signature_script(
-            beacon::beacon_redeem(&plan.terms.oracle_keys, ORACLE_THRESHOLD, p, d),
+            beacon::beacon_redeem_f(&plan.terms.oracle_keys, ORACLE_THRESHOLD, p, d, f),
             beacon::use_pushes(k_beacon as i64),
         )
         .unwrap();
@@ -1570,7 +1576,7 @@ mod lifecycle_tests {
         let p = 4_000_000_000i64;
         let d = 1_000i64;
         let (tb, _, bid) =
-            build_beacon_create(&miner, &[coin(&miner, 1, 10)], &oracles, p, d).unwrap();
+            build_beacon_create(&miner, &[coin(&miner, 1, 10)], &oracles, p, d, 750).unwrap();
         let beacon = (
             TransactionOutpoint::new(tb.id(), 0),
             UtxoEntry::new(
@@ -1647,6 +1653,7 @@ mod lifecycle_tests {
             &beacon,
             p,
             d,
+            750,
             &nb,
         )
         .unwrap();

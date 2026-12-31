@@ -222,7 +222,8 @@ offer's script checks the mint:
 - the term starts no earlier than `D` and ends within 24 hours of it;
 - the miner locks exactly half of what holders are owed at `P` (`owed(O) / 2`), and the offer
   continues at output `k` with what is left (at least 1 KAS);
-- the term fee is at least `owed x quote / 1,000,000`;
+- the term fee is at least `owed x max(quote, F) / 1,000,000`, where `F` is the oracles' minimum
+  fee published in the beacon header (`<P8> <D8> <F8>`, signed with the price);
 - output 0 is this miner's vault (rebuilt from the per-mint fields and the miner's fixed vault
   code) holding at least `owed + miner lock + 92% of the fee`.
 
@@ -230,8 +231,14 @@ The vault keeps its per-mint fields (kWh price, term start and end, fee) in a fi
 start of its code, so the rest of its code is the same for every vault of one miner and the offer
 can rebuild it. The miner raises, lowers or withdraws his quote at any time with his signature;
 doing so spends the offer, so a pending mint against the old quote simply fails and can't be
-overcharged. Wallets pick the cheapest offer; the formula fee is the minimum a wallet accepts,
-and a quote below it is lifted to it.
+overcharged. A script can't see other UTXOs, so choosing the cheapest offer is the wallet's job;
+the minimum is enforced on chain through `F`, and a quote below it is lifted to it.
+
+Default quote: a miner's wallet suggests the formula with the plain trend (noise included), which
+climbs quickly in a falling market (around 9% a month in a bear, as the first version of the
+fee did). The miner can quote lower or higher. Wallets show him the comparison with a USDT round
+trip (about 0.3% once): a quote of `q` per day is cheaper than USDT for `0.3% / q` days of
+protection; past that, holders use USDT, and at those times that is the best choice for them.
 
 ## 11f. Term fee and the oracle nodes' fee box (`mwatt-covenant::nodebox`)
 

@@ -10,7 +10,6 @@ use kaspa_txscript::caches::Cache;
 use kaspa_txscript::covenants::CovenantsContext;
 use kaspa_txscript::{pay_to_script_hash_signature_script, EngineCtx, TxScriptEngine};
 use mwatt_covenant::beacon::*;
-use mwatt_covenant::oracle_message;
 use secp256k1::{Keypair, Message, Secp256k1, SecretKey};
 
 const B_ID: [u8; 32] = [9u8; 32];
@@ -33,7 +32,10 @@ fn keys() -> Vec<[u8; 32]> {
 }
 fn sig(k: &Keypair, p: i64, d: i64) -> [u8; 64] {
     Secp256k1::new()
-        .sign_schnorr_no_aux_rand(&Message::from_digest(oracle_message(p, d)), k)
+        .sign_schnorr_no_aux_rand(
+            &Message::from_digest(mwatt_covenant::beacon::beacon_message(p, d, 0)),
+            k,
+        )
         .serialize()
 }
 fn bound(amount: u64, spk: ScriptPublicKey) -> TransactionOutput {

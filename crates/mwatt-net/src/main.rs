@@ -66,6 +66,8 @@ struct Opts {
     fee: u64,
     term_minutes: i64,
     term_fee_pct: f64,
+    floor_ppm: i64,
+    trend_pct: f64,
     args: Vec<String>,
 }
 
@@ -76,6 +78,8 @@ fn opts() -> Opts {
         fee: 20_000,
         term_minutes: 1440,
         term_fee_pct: 0.3,
+        floor_ppm: 750,
+        trend_pct: 0.0,
         args: vec![],
     };
     let mut it = std::env::args().skip(1);
@@ -95,6 +99,19 @@ fn opts() -> Opts {
                     .unwrap_or_else(|| die("--fee <sompi>"))
             }
             "--public" => o.rpc = "public".into(),
+            "--trend" => {
+                o.trend_pct = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_else(|| die("--trend <percent fall a day>"))
+            }
+            "--floor" => {
+                o.floor_ppm = it
+                    .next()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .map(|v| (v * 10_000.0).round() as i64)
+                    .unwrap_or_else(|| die("--floor <percent per term>"))
+            }
             "--term-fee" => {
                 o.term_fee_pct = it
                     .next()
@@ -158,16 +175,47 @@ fn load_beacon() -> (kaspa_hashes::Hash, TransactionOutpoint, i64, i64) {
     )
 }
 
-fn save_beacon(id: kaspa_hashes::Hash, op: TransactionOutpoint, p: i64, d: i64) {
+/// The oracles' minimum term fee (ppm) currently in the beacon (0 for an old beacon file).
+fn beacon_floor() -> i64 {
+    fs::read_to_string(BEACON_FILE)
+        .ok()
+        .and_then(|t| t.split_whitespace().nth(5).and_then(|x| x.parse().ok()))
+        .unwrap_or(0)
+}
+
+/// The default miner quote: the formula with the plain price trend (`--trend <percent a day>` on
+/// testnet, where there is no price history), so it climbs in a falling market. Never below the
+/// oracles' minimum in the beacon.
+fn default_quote(o: &Opts) -> i64 {
+    let trend = o.trend_pct / 100.0;
+    (mwatt_core::fee::fee_ppm(trend, 1, 1) as i64).max(beacon_floor())
+}
+
+/// Show a miner how his quote compares with a holder's alternative, a USDT round trip.
+fn usdt_compare(quote: i64) {
+    let usdt = mwatt_core::fee::USDT_ROUND_TRIP_PPM as f64 / 1e4;
+    let days = mwatt_core::fee::days_cheaper_than_usdt(quote as _);
+    println!(
+        "holders pay {:.3}% a day (about {:.1}% a month); USDT costs about {usdt}% once (sell and buy back)",
+        quote as f64 / 1e4,
+        quote as f64 / 1e4 * 30.0
+    );
+    println!(
+        "  -> cheaper than USDT for protection up to {days:.1} days; past that, holders use USDT instead"
+    );
+}
+
+fn save_beacon(id: kaspa_hashes::Hash, op: TransactionOutpoint, p: i64, d: i64, f: i64) {
     fs::write(
         BEACON_FILE,
         format!(
-            "{} {} {} {} {}\n",
+            "{} {} {} {} {} {}\n",
             hex::encode(id.as_bytes()),
             hex::encode(op.transaction_id.as_bytes()),
             op.index,
             p,
-            d
+            d,
+            f
         ),
     )
     .unwrap_or_else(|e| die(&format!("cannot save beacon state: {e}")));
@@ -683,13 +731,13 @@ async fn main() {
                 .unwrap_or_else(|e| die(&format!("{e}")))
                 .virtual_daa_score as i64;
             let u = utxos_of(&c, &address_of(&k)).await;
-            let (tx, _, id) =
-                cov::build_beacon_create(&k, &u, &keys, p, d).unwrap_or_else(|e| die(&e));
+            let (tx, _, id) = cov::build_beacon_create(&k, &u, &keys, p, d, o.floor_ppm)
+                .unwrap_or_else(|e| die(&e));
             let txid = c
                 .submit_transaction(RpcTransaction::from(&tx), false)
                 .await
                 .unwrap_or_else(|e| die(&format!("node refused: {e}")));
-            save_beacon(id, TransactionOutpoint::new(txid, 0), p, d);
+            save_beacon(id, TransactionOutpoint::new(txid, 0), p, d, o.floor_ppm);
             println!(
                 "beacon created: covenant id {}  tx {txid}  price {p} sompi/USD at DAA {d}",
                 hex::encode(id.as_bytes())
@@ -709,7 +757,13 @@ async fn main() {
                 .virtual_daa_score as i64;
             let entry = UtxoEntry::new(
                 cov::BEACON_KAS,
-                mwatt_covenant::beacon::beacon_spk(&keys, cov::ORACLE_THRESHOLD, old_p, old_d),
+                mwatt_covenant::beacon::beacon_spk_f(
+                    &keys,
+                    cov::ORACLE_THRESHOLD,
+                    old_p,
+                    old_d,
+                    beacon_floor(),
+                ),
                 0,
                 false,
                 Some(id),
@@ -721,17 +775,21 @@ async fn main() {
                 &oracles,
                 &[0, 1, 2],
                 &(op, entry),
-                (old_p, old_d),
+                (old_p, old_d, beacon_floor()),
                 p,
                 d,
+                o.floor_ppm,
             )
             .unwrap_or_else(|e| die(&e));
             let txid = c
                 .submit_transaction(RpcTransaction::from(&tx), false)
                 .await
                 .unwrap_or_else(|e| die(&format!("node refused: {e}")));
-            save_beacon(id, TransactionOutpoint::new(txid, 0), p, d);
-            println!("beacon updated: tx {txid}  price {p} sompi/USD at DAA {d}");
+            save_beacon(id, TransactionOutpoint::new(txid, 0), p, d, o.floor_ppm);
+            println!(
+                "beacon updated: tx {txid}  price {p} sompi/USD at DAA {d}, minimum fee {}% a term",
+                o.floor_ppm as f64 / 1e4
+            );
         }
         Some("beacon-show") => {
             let (id, op, p, d) = load_beacon();
@@ -784,13 +842,14 @@ async fn main() {
             );
         }
         Some("offer-create") => {
-            let pct = f64_arg(
-                &o,
-                1,
-                "offer-create <quote_percent_per_term> <kas>   e.g. offer-create 0.2 300",
-            );
-            let kas = f64_arg(&o, 2, "offer-create <quote_percent_per_term> <kas>");
-            let quote = (pct * 10_000.0).round() as i64;
+            let usage =
+                "offer-create <quote_percent_per_term | default> <kas>   e.g. offer-create 0.2 300";
+            let kas = f64_arg(&o, 2, usage);
+            let quote = match o.args.get(1).map(String::as_str) {
+                Some("default") => default_quote(&o),
+                _ => (f64_arg(&o, 1, usage) * 10_000.0).round() as i64,
+            };
+            let pct = quote as f64 / 1e4;
             let (bid, _, _, _) = load_beacon();
             let k = load_key();
             let keys: Vec<[u8; 32]> = load_oracles().iter().map(cov::xonly).collect();
@@ -811,20 +870,23 @@ async fn main() {
                 ("offer_quote", quote.to_string()),
             ]);
             println!("offered {kas} KAS of backing at {pct}% a term - tx {id}");
+            usdt_compare(quote);
         }
         Some("offer-quote") | Some("offer-withdraw") => {
             let withdraw = o.args[0] == "offer-withdraw";
             let new_quote = if withdraw {
                 None
             } else {
-                Some(
+                Some(if o.args.get(1).map(String::as_str) == Some("default") {
+                    default_quote(&o)
+                } else {
                     (f64_arg(
                         &o,
                         1,
-                        "offer-quote <new_percent_per_term>   (raise or lower)",
+                        "offer-quote <new_percent_per_term | default>   (raise or lower)",
                     ) * 10_000.0)
-                        .round() as i64,
-                )
+                        .round() as i64
+                })
             };
             let (bid, _, _, _) = load_beacon();
             let k = load_key();
@@ -859,6 +921,7 @@ async fn main() {
                         ("offer_kas", tx.outputs[0].value.to_string()),
                         ("offer_quote", q.to_string()),
                     ]);
+                    usdt_compare(q);
                     println!(
                         "offer now {}% a term ({} before) - tx {id}",
                         q as f64 / 1e4,
@@ -908,7 +971,13 @@ async fn main() {
                 bop,
                 UtxoEntry::new(
                     cov::BEACON_KAS,
-                    mwatt_covenant::beacon::beacon_spk(&keys, cov::ORACLE_THRESHOLD, p, d),
+                    mwatt_covenant::beacon::beacon_spk_f(
+                        &keys,
+                        cov::ORACLE_THRESHOLD,
+                        p,
+                        d,
+                        beacon_floor(),
+                    ),
                     0,
                     false,
                     Some(bid),
@@ -930,7 +999,7 @@ async fn main() {
                 ),
             );
             let full_kwh = mwatt_core::fee::transfer_fee_kwh(224e15, 110.0, 20_000.0);
-            let floor = (o.term_fee_pct * 10_000.0).round() as i64;
+            let floor = beacon_floor();
             let (plan, lock) =
                 cov::plan_offer_mint(&k, &t, p, d, kwh, mwatt, full_kwh, term_daa, quote, floor);
             let u = utxos_of(&c, &address_of(&k)).await;
@@ -946,6 +1015,7 @@ async fn main() {
                 &beacon,
                 p,
                 d,
+                floor,
                 &node_box,
             )
             .unwrap_or_else(|e| die(&e));
@@ -954,7 +1024,7 @@ async fn main() {
                 .await
                 .unwrap_or_else(|e| die(&format!("node refused: {e}")));
             let nb_last = tx.outputs.len() - 1;
-            save_beacon(bid, TransactionOutpoint::new(id, 3), p, d);
+            save_beacon(bid, TransactionOutpoint::new(id, 3), p, d, floor);
             state_set(&[
                 ("offer_tx", hex::encode(id.as_bytes())),
                 ("offer_index", "2".into()),

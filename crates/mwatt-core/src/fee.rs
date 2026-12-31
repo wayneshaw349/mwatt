@@ -29,6 +29,8 @@ pub struct Stats {
     pub window_days: usize,
     pub term_hours: u64,
     pub trend: f64,
+    /// The plain trend, noise included: the default miner quote uses it (rises fast in a bear).
+    pub trend_raw: f64,
     /// Mean absolute daily move over 7 days (volatility pause input).
     pub mean_abs_7d: f64,
 }
@@ -63,14 +65,31 @@ pub fn stats(closes: &[NanoUsd]) -> Stats {
     // Only a real fall counts: the mean drop must exceed two standard errors of daily noise.
     let w = tail(&r, window_days);
     let trend = (-mean(w) - TREND_NOISE_SE * std(w) / (w.len() as f64).sqrt()).max(0.0);
+    let trend_raw = (-mean(w)).max(0.0);
     let mean_abs_7d = mean(&tail(&r, 7).iter().map(|x| x.abs()).collect::<Vec<_>>());
     Stats {
         vol_ratio,
         window_days,
         term_hours,
         trend,
+        trend_raw,
         mean_abs_7d,
     }
+}
+
+/// Typical cost of protecting with USDT instead (sell KAS, buy back later: exchange and withdraw
+/// fees), in ppm, for comparing a miner's quote with the holder's alternative.
+pub const USDT_ROUND_TRIP_PPM: Ppm = 3_000;
+
+/// Days of protection for which a quote (ppm per daily term) is cheaper than a USDT round trip.
+pub fn days_cheaper_than_usdt(quote_ppm: Ppm) -> f64 {
+    USDT_ROUND_TRIP_PPM as f64 / quote_ppm.max(1) as f64
+}
+
+/// The default miner quote: the formula with the plain trend, so it climbs quickly in a falling
+/// market (around 9% a month in a bear). Miners may quote lower or higher; never below `floor`.
+pub fn default_quote_ppm(s: &Stats, used: MicroUnits, offered: MicroUnits) -> Ppm {
+    fee_ppm(s.trend_raw, used, offered).max(fee_ppm(s.trend, used, offered))
 }
 
 /// Standard errors of noise a fall must exceed before the trend fee applies.
@@ -173,6 +192,26 @@ mod tests {
             c.push(p as NanoUsd);
         }
         assert_eq!(stats(&c).trend, 0.0);
+    }
+
+    #[test]
+    fn default_quote_climbs_in_a_bear_and_is_never_below_the_minimum() {
+        let mut c = flat(70);
+        let mut p = *c.last().unwrap() as f64;
+        for _ in 0..30 {
+            p *= 0.98;
+            c.push(p as NanoUsd);
+        }
+        let s = stats(&c);
+        let floor = fee_ppm(s.trend, 500, 500);
+        let q = default_quote_ppm(&s, 500, 500);
+        assert!(q > floor);
+        // About 1% a day: well over 9% a month.
+        assert!(q as f64 * 30.0 / 1e4 > 9.0, "default {q} ppm a day");
+        let calm = stats(&flat(91));
+        assert!(default_quote_ppm(&calm, 500, 500) >= fee_ppm(calm.trend, 500, 500));
+        // 0.075% a day beats a 0.3% USDT round trip for 4 days.
+        assert!((days_cheaper_than_usdt(750) - 4.0).abs() < 1e-9);
     }
 
     #[test]

@@ -262,6 +262,14 @@ impl Engine {
     }
 
     /// The fee a mint would pay right now, in ppm.
+    /// The default quote a miner's wallet suggests (see `fee::default_quote_ppm`).
+    pub fn default_quote_ppm(&self) -> Ppm {
+        match self.stats.as_ref() {
+            Some(st) => crate::fee::default_quote_ppm(st, self.used_units(), self.offered_units()),
+            None => self.current_fee_ppm(),
+        }
+    }
+
     pub fn current_fee_ppm(&self) -> Ppm {
         fee_ppm(
             self.term_and_trend().1,

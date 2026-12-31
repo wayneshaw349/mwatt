@@ -13,7 +13,7 @@ use kaspa_hashes::Hash;
 use kaspa_txscript::caches::Cache;
 use kaspa_txscript::covenants::CovenantsContext;
 use kaspa_txscript::{pay_to_script_hash_signature_script, EngineCtx, TxScriptEngine};
-use mwatt_covenant::beacon::{beacon_redeem, beacon_spk, use_pushes};
+use mwatt_covenant::beacon::{beacon_redeem_f, beacon_spk_f, use_pushes};
 use mwatt_covenant::multi::*;
 use mwatt_covenant::offer::*;
 use secp256k1::{Keypair, Message, Secp256k1, SecretKey};
@@ -69,6 +69,7 @@ struct Mint {
     p: i64,
     d: i64,
     beacon_id: [u8; 32],
+    floor: i64,
 }
 
 /// A fair mint of 100 M-watt at 0.045/kWh, 24h term, fee exactly at the quote.
@@ -92,6 +93,7 @@ fn fair() -> Mint {
         p: P,
         d: D,
         beacon_id: B_ID,
+        floor: 750,
     }
 }
 
@@ -103,13 +105,13 @@ fn run(m: &Mint) -> Result<(), String> {
         UtxoEntry::new(m.offer_in as u64, offer.clone(), 0, false, None),
         UtxoEntry::new(
             1_000,
-            beacon_spk(&k, 2, m.p, m.d),
+            beacon_spk_f(&k, 2, m.p, m.d, m.floor),
             0,
             false,
             Some(Hash::from_bytes(m.beacon_id)),
         ),
     ];
-    let mut beacon_out = TransactionOutput::new(1_000, beacon_spk(&k, 2, m.p, m.d));
+    let mut beacon_out = TransactionOutput::new(1_000, beacon_spk_f(&k, 2, m.p, m.d, m.floor));
     beacon_out.covenant = Some(CovenantBinding::new(2, Hash::from_bytes(m.beacon_id)));
     let outputs = vec![
         TransactionOutput::new(m.vault as u64, m.vault_spk.clone()),
@@ -131,8 +133,11 @@ fn run(m: &Mint) -> Result<(), String> {
         back_pushes(&T_ID, m.o, &m.terms, m.p, m.d, 1),
     )
     .unwrap();
-    inputs[2].signature_script =
-        pay_to_script_hash_signature_script(beacon_redeem(&k, 2, m.p, m.d), use_pushes(2)).unwrap();
+    inputs[2].signature_script = pay_to_script_hash_signature_script(
+        beacon_redeem_f(&k, 2, m.p, m.d, m.floor),
+        use_pushes(2),
+    )
+    .unwrap();
     execute(inputs, outputs, utxos, &[1, 2])
 }
 
@@ -288,4 +293,17 @@ fn miner_spend(signer: &Keypair) -> Result<(), String> {
 fn only_the_miner_can_requote_or_withdraw() {
     assert_eq!(miner_spend(&miner()), Ok(()));
     assert!(miner_spend(&key(45)).is_err());
+}
+
+#[test]
+fn quote_below_the_oracles_minimum_is_lifted_to_it() {
+    // Oracles publish a minimum of 0.5% (a bear market); the 0.2% quote no longer suffices.
+    let mut m = fair();
+    m.floor = 5_000;
+    assert!(run(&m).is_err(), "fee at the quote, under the minimum");
+    let owed = owed_for(m.o, m.terms.kwh_micro_usd, P);
+    m.terms.term_fee = owed / 1000 * 5_000 / 1000;
+    m.vault = owed + owed / 2 + m.terms.term_fee * 92 / 100;
+    m.vault_spk = vault_spk(&T_ID, m.o, &m.terms, TLEN);
+    assert_eq!(run(&m), Ok(()), "fee at the minimum");
 }
