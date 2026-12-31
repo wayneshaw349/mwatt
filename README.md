@@ -82,7 +82,7 @@ submits them. Testnet only: its key file holds testnet coins and is never printe
    $0.045/kWh, KAS $0.025; the vault and token are minted in one transaction and `verify_mint` is
    checked before sending), `... -- transfer <kaspatest:address> 30` (usage fee into your fee box).
    Miner offers: `... -- offer-create 0.2 300` puts 300 KAS of backing on offer at 0.2% a term
-   (`offer-create default 300 --drawdown 20` uses the default quote with KAS 20% below its high; each
+   (`offer-create default 300` uses the default quote, a steady 6.4% a month; each
    quote prints how it compares with a USDT round trip). `beacon-update <kas_usd> --floor 0.075`
    sets the oracles' minimum fee, enforced on chain;
    `offer-quote 0.1` lowers (or raises) it, `offer-withdraw` takes it back. `beacon-update <kas_usd>`

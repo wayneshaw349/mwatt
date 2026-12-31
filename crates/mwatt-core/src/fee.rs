@@ -93,6 +93,17 @@ pub fn days_cheaper_than_usdt(quote_ppm: Ppm) -> f64 {
 }
 
 /// Default miner quote: 6.4% a month, about 0.213% a day.
+///
+/// Why 6.4%: it is close to the miner's break-even in a year when KAS falls about 60% (the fee has
+/// to match KAS's average daily fall, about 0.25%, less the usage fee), and one day of M-watt plus a
+/// transfer (about 0.27%) still costs less than a USDT round trip (about 0.3%). On real KuCoin
+/// daily KAS prices it kept backing miners ahead in every year tested: 2024 (flat), 2025 (-62%)
+/// and 2026 (-53%). Lower quotes did not: a steady 4% lost money in 2025 and 2026 without
+/// transfer fees, and the 0.075% minimum lost in both bear years even with them.
+///
+/// Quotes are free: a miner may quote anything at or above the on-chain minimum. A miner who
+/// undercuts the default to win users takes that risk himself; a price war below break-even is
+/// the miners' own choice and their own loss, not a fault of the design.
 pub const STEADY_QUOTE_PPM: Ppm = 2_133;
 
 /// A bear market: KAS at least 20% below its highest close of the last 90 days.

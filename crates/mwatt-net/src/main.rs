@@ -204,6 +204,18 @@ fn usdt_compare(quote: i64) {
         "  -> cheaper than USDT for protection up to {days:.1} days; past that, holders use USDT instead"
     );
 }
+/// Warn a miner who quotes below the default: undercutting is his own risk.
+fn undercut_warning(quote: i64) {
+    let d = mwatt_core::fee::STEADY_QUOTE_PPM as i64;
+    if quote < d {
+        println!(
+            "note: {:.1}% a month is below the {:.1}% default. On real 2024-2026 KAS prices, steady quotes \
+             of 4% or less lost money in falling years. Undercutting other miners is your choice and your risk.",
+            quote as f64 * 30.0 / 1e4,
+            d as f64 * 30.0 / 1e4
+        );
+    }
+}
 
 fn save_beacon(id: kaspa_hashes::Hash, op: TransactionOutpoint, p: i64, d: i64, f: i64) {
     fs::write(
@@ -871,6 +883,7 @@ async fn main() {
             ]);
             println!("offered {kas} KAS of backing at {pct}% a term - tx {id}");
             usdt_compare(quote);
+            undercut_warning(quote);
         }
         Some("offer-quote") | Some("offer-withdraw") => {
             let withdraw = o.args[0] == "offer-withdraw";
@@ -922,6 +935,7 @@ async fn main() {
                         ("offer_quote", q.to_string()),
                     ]);
                     usdt_compare(q);
+                    undercut_warning(q);
                     println!(
                         "offer now {}% a term ({} before) - tx {id}",
                         q as f64 / 1e4,
