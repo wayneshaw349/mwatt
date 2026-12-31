@@ -197,8 +197,8 @@ fn send(
 #[test]
 fn transfer_pays_the_miner_its_usage_fee() {
     let t = terms();
-    // Alice holds 100 M-watt and sends 30: she moves 100 M-watt (30 + 70 change): one tenth.
-    let fee = usage_fee(100_000, &t) as u64;
+    // Alice holds 100 M-watt and sends 30 (70 comes back as change): 30 transferred, one tenth.
+    let fee = usage_fee(30_000, &t) as u64;
     assert_eq!(fee, 21_600_000); // up to 100 M-watt: one tenth of the full 2.16 KAS
     assert_eq!(
         send(100_000, 30_000, Some((miner_fee_spk(&t), fee)), None, false),
@@ -284,51 +284,17 @@ fn redeeming_against_a_vault_pays_no_usage_fee() {
 #[test]
 fn fee_rises_in_tenths_and_is_capped() {
     let t = terms();
-    // 1 M-watt pays one tenth; 250 M-watt pays three tenths.
-    let small = usage_fee(1_000, &t) as u64;
-    assert_eq!(small, 21_600_000);
+    // Up to 100 M-watt transferred pays one tenth; 250 pays three tenths.
+    assert_eq!(usage_fee(1_000, &t), 21_600_000);
     assert_eq!(usage_fee(250_000, &t), 64_800_000);
-    assert_eq!(
-        send(
-            250_000,
-            100_000,
-            Some((miner_fee_spk(&t), 64_800_000)),
-            None,
-            false
-        ),
-        Ok(())
-    );
-    assert!(send(
-        250_000,
-        100_000,
-        Some((miner_fee_spk(&t), 43_200_000)),
-        None,
-        false
-    )
-    .is_err());
-    assert_eq!(
-        send(1_000, 400, Some((miner_fee_spk(&t), small)), None, false),
-        Ok(())
-    );
-    assert!(send(
-        1_000,
-        400,
-        Some((miner_fee_spk(&t), small - 1)),
-        None,
-        false
-    )
-    .is_err());
-    // 5,000 M-watt pays the full fee, not five times it.
-    let big = usage_fee(5_000_000, &t) as u64;
-    assert_eq!(big, 216_000_000);
-    assert_eq!(
-        send(
-            5_000_000,
-            1_000_000,
-            Some((miner_fee_spk(&t), big)),
-            None,
-            false
-        ),
-        Ok(())
-    );
+    let f = |held, sent, fee| send(held, sent, Some((miner_fee_spk(&t), fee)), None, false);
+    assert_eq!(f(300_000, 250_000, 64_800_000), Ok(()));
+    assert!(f(300_000, 250_000, 43_200_000).is_err());
+    // Holding 1,000 M-watt and sending 10: only the 10 transferred counts, not the 990 change.
+    assert_eq!(f(1_000_000, 10_000, 21_600_000), Ok(()));
+    assert!(f(1_000_000, 10_000, 21_599_999).is_err());
+    // Sending 2,000 M-watt pays the full fee once.
+    assert_eq!(usage_fee(2_000_000, &t), 216_000_000);
+    assert_eq!(f(5_000_000, 2_000_000, 216_000_000), Ok(()));
+    assert!(f(5_000_000, 2_000_000, 215_999_999).is_err());
 }

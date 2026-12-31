@@ -106,36 +106,46 @@ fn body_with_len(body_len: i64) -> Result<Vec<u8>, ScriptBuilderError> {
         .add_i64(MAX_INPUTS + 1)?
         .add_op(OpLessThan)?
         .add_op(OpVerify)?;
-    b.add_i64(0)?; // key_in: units held by key-owned inputs (the usage-fee base on the way in)
+    // inA / inB: units this transaction's M-watt inputs held for output A's / B's owner, so the
+    // usage fee is charged only on what each owner GAINS (change back to yourself is free).
+    b.add_i64(0)?.add_i64(0)?; // inA inB
     for k in 0..MAX_INPUTS {
-        b.add_i64(3)?
+        // depths: inB0 inA1 total2 B3 ID4 n5 kA6 uA7 oA8 kB9 uB10 oB11
+        b.add_i64(4)?
             .add_op(OpPick)?
             .add_op(OpCovInputCount)?
             .add_i64(k)?
             .add_op(OpGreaterThan)?;
         b.add_op(OpIf)?;
-        b.add_i64(3)?
+        b.add_i64(4)?
             .add_op(OpPick)?
             .add_i64(k)?
             .add_op(OpCovInputIdx)?; // idx of k-th M-watt input
-                                     // Its redeem script is the tail of its signature script: read its kind and units.
+                                     // Its redeem script is the tail of its signature script: base = where it starts.
         b.add_op(OpDup)?
-            .add_op(OpDup)?
             .add_op(OpTxInputScriptSigLen)?
-            .add_i64(redeem_len - 42)?
+            .add_i64(redeem_len)?
             .add_op(OpSub)?;
-        b.add_op(OpDup)?
+        // owner = bytes [base+1, base+33)
+        b.add_op(OpOver)?
+            .add_op(OpOver)?
             .add_i64(1)?
+            .add_op(OpAdd)?;
+        b.add_i64(2)?
+            .add_op(OpPick)?
+            .add_i64(33)?
             .add_op(OpAdd)?
             .add_op(OpTxInputScriptSigSubstr)?;
-        b.add_data(&[0x51])?.add_op(OpEqual)?; // key-owned?
-        b.add_op(OpSwap)?
-            .add_op(OpDup)?
-            .add_op(OpTxInputScriptSigLen)?
-            .add_i64(redeem_len - UNITS_AT)?
-            .add_op(OpSub)?;
-        b.add_op(OpDup)?
-            .add_i64(8)?
+        // units = bytes [base+34, base+42)
+        b.add_i64(2)?
+            .add_op(OpPick)?
+            .add_i64(2)?
+            .add_op(OpPick)?
+            .add_i64(34)?
+            .add_op(OpAdd)?;
+        b.add_i64(3)?
+            .add_op(OpPick)?
+            .add_i64(42)?
             .add_op(OpAdd)?
             .add_op(OpTxInputScriptSigSubstr)?
             .add_op(OpBin2Num)?;
@@ -143,22 +153,49 @@ fn body_with_len(body_len: i64) -> Result<Vec<u8>, ScriptBuilderError> {
             .add_i64(0)?
             .add_op(OpGreaterThan)?
             .add_op(OpVerify)?;
-        // total += u ; key_in += iskey * u
-        b.add_op(OpTuck)?
-            .add_op(OpMul)?
-            .add_op(OpRot)?
-            .add_op(OpAdd)?;
-        b.add_op(OpSwap)?
-            .add_op(OpRot)?
+        b.add_op(Op2Swap)?.add_op(Op2Drop)?; // owner u
+                                             // total += u
+        b.add_op(OpDup)?
+            .add_i64(5)?
+            .add_op(OpRoll)?
             .add_op(OpAdd)?
-            .add_op(OpSwap)?;
+            .add_op(OpToAltStack)?;
+        // depths: u0 owner1 inB2 inA3 B4 ID5 n6 kA7 uA8 oA9 kB10 uB11 oB12
+        // inA += (owner == oA) * u
+        b.add_i64(1)?
+            .add_op(OpPick)?
+            .add_i64(10)?
+            .add_op(OpPick)?
+            .add_op(OpEqual)?;
+        b.add_i64(1)?
+            .add_op(OpPick)?
+            .add_op(OpMul)?
+            .add_i64(4)?
+            .add_op(OpRoll)?
+            .add_op(OpAdd)?;
+        // depths: inA0 u1 owner2 inB3 B4 ID5 n6 kA7 uA8 oA9 kB10 uB11 oB12
+        // inB += (owner == oB) * u
+        b.add_i64(2)?
+            .add_op(OpPick)?
+            .add_i64(13)?
+            .add_op(OpPick)?
+            .add_op(OpEqual)?;
+        b.add_i64(2)?
+            .add_op(OpPick)?
+            .add_op(OpMul)?
+            .add_i64(4)?
+            .add_op(OpRoll)?
+            .add_op(OpAdd)?;
+        // stack: B owner u inA inB -> B inA inB -> B total inA inB
+        b.add_op(Op2Swap)?.add_op(Op2Drop)?;
+        b.add_op(OpFromAltStack)?.add_op(OpRot)?.add_op(OpRot)?;
         b.add_op(OpEndIf)?;
     }
-    b.add_op(OpToAltStack)?; // key_in
-                             // Stack: sig oB uB kB oA uA kA n ID B total
-                             //   depths: total0 B1 ID2 n3 kA4 uA5 oA6 kB7 uB8 oB9 sig10
-                             // ---- Burn (n == 0): no M-watt outputs at all. Harmless by itself (only owners can burn their
-                             //      own units); a vault pays out only for units burned in the same transaction. ----
+    b.add_op(OpToAltStack)?.add_op(OpToAltStack)?; // alt: inB, inA (inA on top)
+                                                   // Stack: sig oB uB kB oA uA kA n ID B total
+                                                   //   depths: total0 B1 ID2 n3 kA4 uA5 oA6 kB7 uB8 oB9 sig10
+                                                   // ---- Burn (n == 0): no M-watt outputs at all. Harmless by itself (only owners can burn their
+                                                   //      own units); a vault pays out only for units burned in the same transaction. ----
     b.add_i64(3)?
         .add_op(OpPick)?
         .add_i64(0)?
@@ -170,7 +207,10 @@ fn body_with_len(body_len: i64) -> Result<Vec<u8>, ScriptBuilderError> {
         .add_i64(0)?
         .add_op(OpNumEqualVerify)?;
     b.add_op(OpDrop)?;
-    b.add_op(OpFromAltStack)?.add_op(OpDrop)?; // no usage fee on burns
+    b.add_op(OpFromAltStack)?
+        .add_op(OpDrop)?
+        .add_op(OpFromAltStack)?
+        .add_op(OpDrop)?; // no usage fee on burns
     b.add_op(OpElse)?;
     // ---- D. outputs ----
     b.add_i64(2)?
@@ -198,25 +238,52 @@ fn body_with_len(body_len: i64) -> Result<Vec<u8>, ScriptBuilderError> {
         .add_op(OpNumEqualVerify)?; // n must be 1 or 2
     b.add_i64(5)?.add_op(OpPick)?; // uA
     b.add_op(OpEndIf)?;
-    // ---- Usage fee to the backing miner: base = max(key-owned units in, key-owned units out);
+    // ---- Usage fee to the backing miner: base = units transferred (what output owners gained);
     //      fee = rate in tenths (one tenth per 100 M-watt moved, up to all of it), paid into the miner's fee box (last input -> last output,
     //      gaining at least the fee; see `crate::feebox`). ----
     //   depths: sumOut0 total1 B2 ID3 n4 kA5 uA6 oA7 kB8 uB9 oB10 sig11
-    b.add_i64(5)?
+    //   base = units transferred = what output owners gained:
+    //     same = (n == 2 and oA == oB)   (two outputs to one owner count together)
+    //     gA = max(0, uA + same x uB - inA) ; gB = (n == 2 and not same) x max(0, uB - inB)
+    b.add_op(OpFromAltStack)?; // inA
+    b.add_i64(8)?
+        .add_op(OpPick)?
+        .add_i64(12)?
+        .add_op(OpPick)?
+        .add_op(OpEqual)?;
+    b.add_i64(6)?
+        .add_op(OpPick)?
+        .add_i64(2)?
+        .add_op(OpNumEqual)?
+        .add_op(OpBoolAnd)?; // same
+    b.add_i64(8)?
         .add_op(OpPick)?
         .add_i64(1)?
+        .add_op(OpPick)?
+        .add_i64(13)?
+        .add_op(OpPick)?
+        .add_op(OpMul)?
+        .add_op(OpAdd)?;
+    b.add_i64(2)?
+        .add_op(OpPick)?
+        .add_op(OpSub)?
+        .add_i64(0)?
+        .add_op(OpMax)?; // gA
+    b.add_op(OpRot)?.add_op(OpDrop)?.add_op(OpSwap)?; // sumOut gA same
+    b.add_op(OpFromAltStack)?; // inB
+    b.add_i64(12)?
+        .add_op(OpPick)?
+        .add_op(OpSwap)?
+        .add_op(OpSub)?
+        .add_i64(0)?
+        .add_op(OpMax)?; // gB
+    b.add_op(OpSwap)?.add_op(OpNot)?.add_op(OpMul)?;
+    b.add_i64(6)?
+        .add_op(OpPick)?
+        .add_i64(2)?
         .add_op(OpNumEqual)?
-        .add_i64(7)?
-        .add_op(OpPick)?
         .add_op(OpMul)?;
-    b.add_i64(9)?
-        .add_op(OpPick)?
-        .add_i64(1)?
-        .add_op(OpNumEqual)?
-        .add_i64(11)?
-        .add_op(OpPick)?
-        .add_op(OpMul)?;
-    b.add_op(OpAdd)?.add_op(OpFromAltStack)?.add_op(OpMax)?;
+    b.add_op(OpAdd)?; // base
     b.add_op(OpTxInputIndex)?
         .add_op(OpDup)?
         .add_op(OpTxInputScriptSigLen)?
