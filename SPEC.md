@@ -189,6 +189,17 @@ inputs: output 0 is the vault again (same script and units outstanding) holding 
 `keep = owed(O)`, output 1 pays the miner at least `vault - keep - FEE_MAX` (> 0). Holders who
 have not redeemed lose nothing; a second sweep finds nothing to take.
 
+## 11e. Mint and supply check (`mwatt-covenant::mint`)
+
+One transaction mints the vault (output 0, its own genesis) and every M-watt token (outputs
+1..=k, one genesis group) from the miner's funding input. Kaspa does not constrain a genesis
+transaction, so supply cannot be capped by a script; instead the token id commits to it: `T =
+covenant_id(funding outpoint, [(index, value, script) of each token output])`. `verify_mint` (run by
+any wallet once, on that one transaction) checks that every output bound to `T` is listed and `T`
+is their genesis id, that each output is P2SH of a shown M-watt redeem script, and that the vault's
+header is `(T, sum of units)`. After that, the token covenant conserves units, so the vault's
+`outstanding` always equals the units in existence.
+
 ## 11d. Pool covenant v1 (`mwatt-covenant::pool`)
 
 Pool UTXO (P2SH, covenant id `P`, KAS reserve = its amount) plus one M-watt UTXO owned by `P`

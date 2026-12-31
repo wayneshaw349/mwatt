@@ -7,10 +7,10 @@ repository.workspace = true
 description = "M-watt vault covenant as Kaspa script (KIP-17), tested against rusty-kaspa's script engine"
 
 [dependencies]
+kaspa-hashes = "=2.3.0"
 kaspa-txscript = "=2.3.0"
 kaspa-consensus-core = "=2.3.0"
 blake2b_simd = "1.0.2"
 
 [dev-dependencies]
 secp256k1 = { version = "0.29", features = ["rand", "global-context"] }
-kaspa-hashes = "=2.3.0"

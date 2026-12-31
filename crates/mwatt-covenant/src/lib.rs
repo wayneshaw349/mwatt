@@ -28,6 +28,7 @@
 //! the submitter adds another input to pay the fee.
 
 pub mod beacon;
+pub mod mint;
 pub mod multi;
 pub mod pool;
 pub mod token;
