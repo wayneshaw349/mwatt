@@ -183,8 +183,7 @@ fn beacon_floor() -> i64 {
         .unwrap_or(0)
 }
 
-/// The default miner quote: the minimum, creeping up as KAS falls from its 90-day high, to about
-/// 6.5% a month at 20% down (moderate bear) and 9% a month at 40% down (deep bear)
+/// The default miner quote: a steady 6.4% a month, never below the beacon's minimum
 /// (`mwatt_core::fee::default_quote_for`). On testnet,
 /// where there is no price history, give the fall with `--drawdown <percent below the high>`.
 fn default_quote(o: &Opts) -> i64 {

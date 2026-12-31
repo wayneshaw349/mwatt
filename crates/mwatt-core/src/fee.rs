@@ -92,6 +92,9 @@ pub fn days_cheaper_than_usdt(quote_ppm: Ppm) -> f64 {
     USDT_ROUND_TRIP_PPM as f64 / quote_ppm.max(1) as f64
 }
 
+/// Default miner quote: 6.4% a month, about 0.213% a day.
+pub const STEADY_QUOTE_PPM: Ppm = 2_133;
+
 /// A bear market: KAS at least 20% below its highest close of the last 90 days.
 pub const BEAR_DRAWDOWN: f64 = 0.20;
 /// The default quote starts rising once KAS is 10% below that high.
@@ -104,26 +107,14 @@ pub const DEEP_BEAR_DRAWDOWN: f64 = 0.40;
 /// Default quote in a deep bear: 0.3% a day, about 9% a month.
 pub const DEEP_BEAR_QUOTE_PPM: Ppm = 3_000;
 
-/// The default miner quote for KAS `drawdown` below its 90-day high, never below `floor`: the
-/// minimum until 10% down, rising in a straight line to about 6.5% a month at 20% down (a
-/// moderate bear), then on to 0.3% a day (about 9% a month) at 40% down (a deep bear).
+/// The default miner quote: a steady 6.4% a month (about 0.213% a day) in every market, never
+/// below `floor`. M-watt is built for value that stays on Kaspa; on 2026's real KAS prices this
+/// kept miners ahead through a -50% year while one day stayed under a USDT round trip. Miners may
+/// quote lower or higher, or stop backing, as they choose. (`drawdown` is kept for callers that
+/// want to show it; it does not change the default.)
 pub fn default_quote_for(drawdown: f64, floor: Ppm) -> Ppm {
-    let ramp = |d0: f64, d1: f64, a: f64, b: f64| {
-        a + ((drawdown - d0) / (d1 - d0)).clamp(0.0, 1.0) * (b - a).max(0.0)
-    };
-    let f = floor as f64;
-    let q = if drawdown <= BEAR_DRAWDOWN {
-        ramp(CREEP_START, BEAR_DRAWDOWN, f, BEAR_QUOTE_PPM as f64)
-    } else {
-        let start = (BEAR_QUOTE_PPM as f64).max(f);
-        ramp(
-            BEAR_DRAWDOWN,
-            DEEP_BEAR_DRAWDOWN,
-            start,
-            DEEP_BEAR_QUOTE_PPM as f64,
-        )
-    };
-    (q.round() as Ppm).max(floor)
+    let _ = drawdown;
+    STEADY_QUOTE_PPM.max(floor)
 }
 
 /// The default miner quote from price statistics (see `default_quote_for`). Miners may quote
@@ -235,7 +226,7 @@ mod tests {
     }
 
     #[test]
-    fn default_quote_creeps_to_6_5_percent_in_a_moderate_bear_and_9_in_a_deep_one() {
+    fn default_quote_is_a_steady_6_4_percent_a_month() {
         let mut c = flat(70);
         let mut p = *c.last().unwrap() as f64;
         for _ in 0..30 {
@@ -243,31 +234,17 @@ mod tests {
             c.push(p as NanoUsd);
         }
         let s = stats(&c);
-        // KAS 45% below its high: a deep bear, so the default is 9% a month (0.3% a day).
-        assert!(s.drawdown_90d > DEEP_BEAR_DRAWDOWN);
+        // The default is a steady 6.4% a month whatever KAS does, never below the minimum.
         assert_eq!(
             default_quote_ppm(&s, 500, 500),
-            DEEP_BEAR_QUOTE_PPM.max(fee_ppm(s.trend, 500, 500))
+            STEADY_QUOTE_PPM.max(fee_ppm(s.trend, 500, 500))
         );
-        // 20% down: a moderate bear, about 6.5% a month; 30% down: halfway to 9%.
-        assert_eq!(default_quote_for(0.20, 750), 2_167);
-        assert_eq!(default_quote_for(0.30, 750), 2_584);
-        assert_eq!(default_quote_for(0.05, 750), 750);
-        // Calm market: the default is the minimum.
+        assert_eq!(default_quote_for(0.45, 750), 2_133);
+        assert_eq!(default_quote_for(0.05, 750), 2_133);
+        assert_eq!(default_quote_for(0.05, 5_000), 5_000);
+        // Calm market: still the steady 6.4%.
         let calm = stats(&flat(91));
-        assert_eq!(
-            default_quote_ppm(&calm, 500, 500),
-            fee_ppm(calm.trend, 500, 500)
-        );
-        // 15% down: halfway between the minimum and 0.3% a day.
-        let mut c = flat(91);
-        let last = *c.last().unwrap() as f64;
-        let high = *c[c.len() - 91..].iter().max().unwrap() as f64;
-        c.push((high * 0.85).min(last) as NanoUsd);
-        let h = stats(&c);
-        let q = default_quote_ppm(&h, 500, 500);
-        let f = fee_ppm(h.trend, 500, 500);
-        assert!(q > f && q < BEAR_QUOTE_PPM, "creeping: {q}");
+        assert_eq!(default_quote_ppm(&calm, 500, 500), STEADY_QUOTE_PPM);
         // 0.075% a day beats a 0.3% USDT round trip for 4 days.
         assert!((days_cheaper_than_usdt(750) - 4.0).abs() < 1e-9);
     }

@@ -244,10 +244,10 @@ doing so spends the offer, so a pending mint against the old quote simply fails 
 overcharged. A script can't see other UTXOs, so choosing the cheapest offer is the wallet's job;
 the minimum is enforced on chain through `F`, and a quote below it is lifted to it.
 
-Default quote: a miner's wallet suggests the minimum while KAS is within 10% of its highest close
-of the last 90 days, then creeps up in a straight line to about 0.217% a day (6.5% a month) at 20% below that
-high (a moderate bear; about the miner's break-even in a -60% year, still under a one-day USDT
-round trip), and on to 0.3% a day (9% a month) at 40% below it (a deep bear). The miner can quote lower or higher. Wallets show him the comparison with a USDT round
+Default quote: a miner's wallet suggests a steady 6.4% a month (about 0.213% a day) in every
+market, never below the minimum. M-watt is built for value that stays on Kaspa: one day stays
+under a USDT round trip, and on 2026's real KAS prices the default kept miners ahead through a
+-50% year. Miners may quote lower or higher, or stop backing, as they choose. The miner can quote lower or higher. Wallets show him the comparison with a USDT round
 trip (about 0.3% once): a quote of `q` per day is cheaper than USDT for `0.3% / q` days of
 protection; past that, holders use USDT, and at those times that is the best choice for them.
 
