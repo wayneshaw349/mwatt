@@ -5,8 +5,9 @@
 //!
 //! * **Settlement at term end** (path 1): allowed only with an oracle price signed for exactly the
 //!   term's end (`D == ENDS_AT`), and only in a transaction whose lock time has reached `D`.
-//! * **Early close** (path 0): allowed with any signed oracle price from after the vault opened
-//!   that shows backing at or below 110%.
+//! * **Early close** (path 0): allowed with a fresh signed oracle price (dated within
+//!   `freshness_window` of the transaction) from after the vault opened that shows backing at or
+//!   below 110%. An old dip cannot be replayed after the market recovers.
 //! * **Holders first:** output 0 must pay the holder at least `min(owed, vault)`, where
 //!   `owed = units x kWh price / KAS price` in KAS.
 //! * **Miner remainder:** output 1 must pay the miner at least `vault - paid - FEE_MAX`
@@ -48,6 +49,9 @@ pub struct VaultParams {
     pub holder_spk: ScriptPublicKey,
     /// Where the miner's remainder goes.
     pub miner_spk: ScriptPublicKey,
+    /// Early close only: the transaction's lock time may be at most this many DAA scores after
+    /// the price's `D`, so an old dip cannot be replayed after the market recovers.
+    pub freshness_window: i64,
     /// Largest network fee the miner remainder may cover, in sompi.
     pub fee_max: i64,
     /// The two oracle keys (x-only Schnorr public keys).
@@ -136,6 +140,14 @@ pub fn vault_script(p: &VaultParams) -> Vec<u8> {
             .add_op(OpPick)?
             .add_i64(p.opened_at)?
             .add_op(OpGreaterThanOrEqual)?
+            .add_op(OpVerify)?;
+        //   ...and fresh: lock_time - D <= freshness_window, so an old dip cannot be replayed.
+        b.add_op(OpTxLockTime)?
+            .add_i64(3)?
+            .add_op(OpPick)?
+            .add_op(OpSub)?;
+        b.add_i64(p.freshness_window)?
+            .add_op(OpLessThanOrEqual)?
             .add_op(OpVerify)?;
         b.add_op(Op2Dup)?
             .add_i64(100)?

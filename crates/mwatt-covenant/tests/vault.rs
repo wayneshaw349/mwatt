@@ -46,6 +46,7 @@ fn world() -> World {
         ends_at: 87_400, // one day of DAA score later (10 per second)
         holder_spk: spk(0xAA),
         miner_spk: spk(0xBB),
+        freshness_window: 600, // about one minute at 10 blocks per second
         fee_max: 10_000,
         oracle_keys: [
             oracles[0].x_only_public_key().0.serialize(),
@@ -323,4 +324,42 @@ fn prices_from_the_future_are_refused() {
         None
     )
     .is_err());
+}
+
+#[test]
+fn old_dip_cannot_be_replayed_after_recovery() {
+    let w = world();
+    let d = 30_000;
+    let p = price(0.0164); // a real dip to about 108% backing at DAA 30,000
+    let owed = owed_sompi(w.params.value_micro_usd, p) as u64;
+    let rest = w.vault_amount - owed - 10_000;
+    let outs = vec![
+        (w.params.holder_spk.clone(), owed),
+        (w.params.miner_spk.clone(), rest),
+    ];
+    // Within one minute of the price: allowed.
+    assert_eq!(
+        settle(
+            &w,
+            p,
+            d,
+            PATH_EARLY_CLOSE,
+            (d + 600) as u64,
+            outs.clone(),
+            None
+        ),
+        Ok(())
+    );
+    // Hours later, after KAS recovered, the same signed dip is refused.
+    assert!(settle(
+        &w,
+        p,
+        d,
+        PATH_EARLY_CLOSE,
+        (d + 601) as u64,
+        outs.clone(),
+        None
+    )
+    .is_err());
+    assert!(settle(&w, p, d, PATH_EARLY_CLOSE, (d + 36_000) as u64, outs, None).is_err());
 }
