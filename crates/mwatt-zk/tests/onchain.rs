@@ -1,4 +1,9 @@
 //! A Groth16 proof of the kWh price, checked by rusty-kaspa's script engine with OP_ZKPRECOMPILE.
+//!
+//! NOTE: kaspa-txscript 2.3.0 deprecates OP_ZKPRECOMPILE for new scripts after the December 2026
+//! BN254 security advisory. This test is kept as a research demo only; M-watt uses oracle
+//! signatures until a sound (hash-based) proof verifier is available on Kaspa.
+#![allow(deprecated)]
 
 use kaspa_consensus_core::hashing::sighash::SigHashReusedValuesUnsync;
 use kaspa_consensus_core::tx::{

@@ -128,7 +128,8 @@ A P2SH output per term. The settlement transaction's signature script pushes `P 
 - Output 1: miner's script, amount >= `vault - paid - FEE_MAX` (skipped if that is not positive).
 
 Anyone may submit. Later versions: M-watt units as a covenant-ID token (KIP-20) with many holders
-per vault, and a Groth16 proof (KIP-16) instead of oracle signatures.
+per vault, and more oracle signers; a ZK proof only once Kaspa has a sound, hash-based verifier
+(BN254/Groth16 was deprecated in December 2026).
 
 ## 11b. M-watt token v2 (`mwatt-covenant::token`)
 
@@ -167,15 +168,21 @@ owned by `P`, kind 2, `n >= 1`; and constant product with a 0.3% fee: KAS in ->
 `(x + 0.997 dx) y' >= x y`, else M-watt in -> `x' (y + 0.997 dy) >= x y` (KAS scaled by 10,000
 sompi to fit 64 bits; pools up to about 90,000 KAS). Liquidity shares come in v2.
 
-## 12. kWh price proof (v0, `mwatt-zk`)
+## 12. kWh price proof (v0, `mwatt-zk`) - research demo, do not deploy
+
+On 6 December 2026 the Ethereum Foundation advised that BN254 should be treated as insecure, and
+kaspa-txscript 2.3.0 deprecates `OP_ZKPRECOMPILE` for new scripts. The covenants therefore rely on
+oracle signatures (section 11). The circuit below is kept so its logic can move to a sound,
+hash-based proof system later.
+
 
 Groth16 over BN254, verified on Kaspa with `OP_ZKPRECOMPILE` tag `0x20`. Public inputs, in order:
 `price`, `prev`, `day`. Private witness: the three hub prices. Constraints: `price` is one of the
 hubs and their median; `0.8 x prev <= price <= 1.2 x prev`. The proof cannot be reused for another
 day or price. Setup here is for testing only; a deployment needs a multi-party trusted setup.
 
-Next: a zkTLS proof (a RISC Zero program checking TLSNotary presentations of the NYISO, ERCOT and
-CAISO responses, wrapped to Groth16) supplies the hub prices. It uses the same opcode and tag.
+Next, once a sound verifier exists: a zkTLS proof that the hub prices came from the NYISO, ERCOT
+and CAISO sites. Until then: more independent oracle signers (for example 3-of-5).
 
 ## 13. Invariants (tested)
 
@@ -188,5 +195,5 @@ CAISO responses, wrapped to Groth16) supplies the hub prices. It uses the same o
 
 - **Data terms:** PJM's Data Miner terms forbid redistribution without PJM membership, so PJM is not
   used. Confirm the current terms of NYISO, ERCOT and CAISO before any launch.
-- Covenants (KIP-17), proof verification (KIP-16) and covenant IDs (KIP-20) are live since the Toccata hard fork (June 2026). The vault covenant is in `mwatt-covenant`; zkTLS grid-price proofs and mining proofs are still to be built, using Groth16 with patched RISC Zero tooling.
+- Covenants (KIP-17), proof verification (KIP-16) and covenant IDs (KIP-20) are live since the Toccata hard fork (June 2026). The vault covenant is in `mwatt-covenant`; zkTLS grid-price proofs and mining proofs wait for a sound proof verifier: BN254 (Groth16) was declared insecure in December 2026 and `OP_ZKPRECOMPILE` is deprecated for new scripts.
 - The command-line tool will be added once testnet covenant support allows real transactions.

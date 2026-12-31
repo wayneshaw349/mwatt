@@ -15,7 +15,7 @@ developer fee. M-watt is not a stablecoin, is not redeemable for dollars, and pr
 | `mwatt-core` | The rules engine: prices, the fee formula, miner backing offers, mint, transfer with usage fee, early close, settlement, rollover and pauses. This is the executable specification Kaspa covenant scripts must match. |
 | `mwatt-pool` | The constant-product (x * y = k) KAS <-> M-watt trading pool math, with liquidity shares and slippage limits. |
 | `mwatt-sim` | Crash tests run on the real rules engine. |
-| `mwatt-zk` | A Groth16 (BN254) proof that the day's kWh price is the median of the three hub prices and inside the +/-20% guard, bound to the term day. Verified inside Kaspa's script engine with `OP_ZKPRECOMPILE` (KIP-16, tag 0x20). The zkTLS step (proving the hub prices came from the grid operators' sites) plugs into the same verifier later. |
+| `mwatt-zk` | **Research demo, do not deploy** (BN254 was declared insecure in December 2026 and Kaspa deprecated `OP_ZKPRECOMPILE` for new scripts). A Groth16 (BN254) proof that the day's kWh price is the median of the three hub prices and inside the +/-20% guard, bound to the term day. Verified inside Kaspa's script engine with `OP_ZKPRECOMPILE` (KIP-16, tag 0x20). M-watt's covenants use two-key oracle signatures instead until a sound hash-based verifier exists. |
 | `mwatt-cli` | `mwatt pool ...`: a local command-line simulation of the trading pool (add/remove liquidity, quote, swap with a slippage limit). Sends nothing to any network. |
 | `mwatt-covenant` | The vault as real Kaspa script (KIP-17): settlement into KAS at term end, early close at 110%, holders paid first, miner remainder, one vault per transaction, two-key oracle signatures checked with `OP_CHECKSIGFROMSTACK`. Also the M-watt **token v2** (KIP-20 covenant ids): key-owned or covenant-owned (pool/vault) tokens, merging up to 3 inputs, transfers with change, units conserved, no hidden outputs, rules carried into every output; burning to redeem. And the **multi-holder vault**: holders redeem their M-watt for KAS in any order or in batches, the vault rebuilds itself with the units left, pro-rata if under 100%, and the miner gets the remainder after the last redemption. And the **pool covenant**: KAS <-> M-watt swaps enforced on chain with constant product and a 0.3% fee kept by the pool. Tested against rusty-kaspa's script engine (`kaspa-txscript` 2.3.0). |
 
@@ -45,7 +45,8 @@ The tests check, among other things, that:
 ## Status
 
 `mwatt-core` is the rules model. Kaspa's Toccata hard fork (June 2026) activated full covenants
-(KIP-17), on-chain Groth16 / RISC Zero proof verification (KIP-16) and covenant IDs (KIP-20), so the
+(KIP-17), on-chain proof verification (KIP-16; deprecated for new scripts since the December 2026 BN254
+advisory) and covenant IDs (KIP-20), so the
 on-chain covenants are being built in `mwatt-covenant`, tested against rusty-kaspa's script engine.
 The ZK pieces (grid-price proofs, proofs of mining) come later. Use testnet only.
 

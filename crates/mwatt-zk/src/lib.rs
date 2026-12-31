@@ -1,6 +1,12 @@
 //! Groth16 proof of the M-watt daily kWh price, verifiable on Kaspa with `OP_ZKPRECOMPILE`
 //! (KIP-16, tag 0x20: generic Groth16 over BN254).
 //!
+//! **Research demo only - do not deploy.** On 6 December 2026 the Ethereum Foundation advised that
+//! BN254 should be treated as insecure, and kaspa-txscript 2.3.0 deprecates `OP_ZKPRECOMPILE` for
+//! new scripts. M-watt's covenants use two-key oracle signatures instead. The circuit logic
+//! (median of three hubs, +/-20% guard, bound to a day) carries over to a future sound,
+//! hash-based proof system when Kaspa supports one.
+//!
 //! **What this proof shows (v0):** given three private hub prices (NYISO, ERCOT, CAISO day-ahead
 //! averages), the public `price` is their median, and it is within the +/-20% spike guard of the
 //! public `prev` price. The public `day` binds the proof to one term day so it cannot be replayed.
