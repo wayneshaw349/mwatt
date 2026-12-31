@@ -79,7 +79,17 @@ pub fn build_mint(
     outputs.extend(token_outs);
     outputs.extend(change);
     let k = allocations.len() as u32;
-    let mut tx = Transaction::new(0, inputs, outputs, 0, Default::default(), 0, vec![]);
+    // Covenant bindings need a Toccata (version 1) transaction; its inputs must carry compute
+    // budgets (`TransactionInput::new_with_compute_budget`, see `crate::exec::budget`).
+    let mut tx = Transaction::new(
+        kaspa_consensus_core::constants::TX_VERSION_TOCCATA,
+        inputs,
+        outputs,
+        0,
+        Default::default(),
+        0,
+        vec![],
+    );
     tx.populate_genesis_covenants(&[
         GenesisCovenantGroup::new(0, vec![0]),
         GenesisCovenantGroup::new(0, (1..=k).collect()),

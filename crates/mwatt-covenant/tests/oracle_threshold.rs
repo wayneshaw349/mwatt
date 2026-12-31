@@ -73,15 +73,20 @@ fn settle(sigs: Vec<Option<[u8; 64]>>) -> Result<(), String> {
     let ptx = PopulatedTransaction::new(&tx, vec![utxo.clone()]);
     let cache = Cache::new(10);
     let reused = SigHashReusedValuesUnsync::new();
-    TxScriptEngine::from_transaction_input(
-        &ptx,
-        &input,
-        0,
-        &utxo,
-        EngineCtx::new(&cache).with_reused(&reused),
-        Default::default(),
-    )
-    .execute()
+    {
+        let mut vm = TxScriptEngine::from_transaction_input_with_script_units_limit(
+            &ptx,
+            &input,
+            0,
+            &utxo,
+            EngineCtx::new(&cache).with_reused(&reused),
+            Default::default(),
+            mwatt_covenant::exec::limit(&input),
+        );
+        let r = vm.execute();
+        mwatt_covenant::exec::record(0, vm.used_script_units().0);
+        r
+    }
     .map_err(|e| e.to_string())
 }
 

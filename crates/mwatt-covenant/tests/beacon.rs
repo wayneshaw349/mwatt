@@ -72,17 +72,22 @@ fn spend(pushes: Vec<u8>, outputs: Vec<TransactionOutput>) -> Result<(), String>
     let cov = CovenantsContext::from_tx(&ptx).map_err(|e| e.to_string())?;
     let cache = Cache::new(10);
     let reused = SigHashReusedValuesUnsync::new();
-    TxScriptEngine::from_transaction_input(
-        &ptx,
-        &input,
-        0,
-        &utxo,
-        EngineCtx::new(&cache)
-            .with_reused(&reused)
-            .with_covenants_ctx(&cov),
-        Default::default(),
-    )
-    .execute()
+    {
+        let mut vm = TxScriptEngine::from_transaction_input_with_script_units_limit(
+            &ptx,
+            &input,
+            0,
+            &utxo,
+            EngineCtx::new(&cache)
+                .with_reused(&reused)
+                .with_covenants_ctx(&cov),
+            Default::default(),
+            mwatt_covenant::exec::limit(&input),
+        );
+        let r = vm.execute();
+        mwatt_covenant::exec::record(0, vm.used_script_units().0);
+        r
+    }
     .map_err(|e| e.to_string())
 }
 

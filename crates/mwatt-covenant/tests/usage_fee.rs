@@ -122,9 +122,21 @@ fn send(
     let ctx = EngineCtx::new(&cache)
         .with_reused(&reused)
         .with_covenants_ctx(&cov);
-    TxScriptEngine::from_transaction_input(&ptx, &input, 0, &utxo, ctx, Default::default())
-        .execute()
-        .map_err(|e| e.to_string())
+    {
+        let mut vm = TxScriptEngine::from_transaction_input_with_script_units_limit(
+            &ptx,
+            &input,
+            0,
+            &utxo,
+            ctx,
+            Default::default(),
+            mwatt_covenant::exec::limit(&input),
+        );
+        let r = vm.execute();
+        mwatt_covenant::exec::record(0, vm.used_script_units().0);
+        r
+    }
+    .map_err(|e| e.to_string())
 }
 
 #[test]

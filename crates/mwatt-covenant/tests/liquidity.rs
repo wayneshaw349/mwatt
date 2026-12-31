@@ -104,15 +104,20 @@ fn run(ins: Vec<In>, outputs: Vec<TransactionOutput>) -> Result<(), String> {
         let ctx = EngineCtx::new(&cache)
             .with_reused(&reused)
             .with_covenants_ctx(&cc);
-        TxScriptEngine::from_transaction_input(
-            &ptx,
-            &inputs[k],
-            k,
-            &utxos[k],
-            ctx,
-            Default::default(),
-        )
-        .execute()
+        {
+            let mut vm = TxScriptEngine::from_transaction_input_with_script_units_limit(
+                &ptx,
+                &inputs[k],
+                k,
+                &utxos[k],
+                ctx,
+                Default::default(),
+                mwatt_covenant::exec::limit(&inputs[k]),
+            );
+            let r = vm.execute();
+            mwatt_covenant::exec::record(k, vm.used_script_units().0);
+            r
+        }
         .map_err(|e| format!("input {k}: {e}"))?;
     }
     Ok(())

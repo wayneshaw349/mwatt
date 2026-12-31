@@ -151,15 +151,20 @@ fn run(
         let ctx = EngineCtx::new(&cache)
             .with_reused(&reused)
             .with_covenants_ctx(&cov);
-        TxScriptEngine::from_transaction_input(
-            &ptx,
-            &inputs[i],
-            i,
-            &utxos[i],
-            ctx,
-            Default::default(),
-        )
-        .execute()
+        {
+            let mut vm = TxScriptEngine::from_transaction_input_with_script_units_limit(
+                &ptx,
+                &inputs[i],
+                i,
+                &utxos[i],
+                ctx,
+                Default::default(),
+                mwatt_covenant::exec::limit(&inputs[i]),
+            );
+            let r = vm.execute();
+            mwatt_covenant::exec::record(i, vm.used_script_units().0);
+            r
+        }
         .map_err(|e| format!("input {i}: {e}"))?;
     }
     Ok(())

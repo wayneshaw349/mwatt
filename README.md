@@ -60,3 +60,21 @@ The author does not operate, host or take any fee from M-watt.
 ## License
 
 MIT
+
+## Testnet (`mwatt-net`)
+
+`mwatt-net` talks to **your own** Kaspa testnet node, signs transactions on your computer and
+submits them. Testnet only: its key file holds testnet coins and is never printed or committed.
+
+1. Run a node (rusty-kaspa release), Testnet-10 with Toccata:
+   `kaspad --testnet --netsuffix=10 --utxoindex --rpclisten-borsh=127.0.0.1:17210`
+2. `cargo run -p mwatt-net -- status` (node version, network, synced?)
+3. `cargo run -p mwatt-net -- keygen` then `... -- address`, and get testnet KAS from a faucet.
+4. `cargo run -p mwatt-net -- balance`, `... -- send <kaspatest:address> <kas>`
+5. `cargo run -p mwatt-net -- budgets` shows the compute budget declared per covenant input.
+
+**Compute budgets.** After Toccata every version-1 input declares a compute budget; the engine
+may use `budget x 10,000` script units plus 9,999 free. A signature check costs about 100,000
+units and everything else in these covenants under 10,000, so inputs declare
+`2 + 10 x signatures` (`mwatt_covenant::exec::budget`). The whole test suite runs every covenant
+under exactly that limit (`MWATT_UNLIMITED=1 MWATT_UNITS=1 cargo test` prints what each used).

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/mwatt-core", "crates/mwatt-pool", "crates/mwatt-sim", "crates/mwatt-covenant", "crates/mwatt-zk", "crates/mwatt-cli"]
+members = ["crates/mwatt-core", "crates/mwatt-pool", "crates/mwatt-sim", "crates/mwatt-covenant", "crates/mwatt-zk", "crates/mwatt-cli", "crates/mwatt-net"]
 
 [workspace.package]
 version = "0.1.0"
