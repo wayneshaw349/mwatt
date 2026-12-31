@@ -22,7 +22,8 @@
 //!   mwatt-net pool-create <mwatt> <kas> open a trading pool; your receipt holds all its shares
 //!   mwatt-net buy <kas> | sell          swap against the pool (0.3% fee stays in the pool)
 //!
-//! Options: --rpc ws://127.0.0.1:17210 (your node's wRPC Borsh port), --net 10 | 12 (testnet).
+//! Options: --public (a community testnet node, no node of your own needed), or
+//! --rpc ws://127.0.0.1:17210 (your node's wRPC Borsh port); --net 10 | 12 (testnet).
 
 mod cov;
 
@@ -85,6 +86,7 @@ fn opts() -> Opts {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or_else(|| die("--fee <sompi>"))
             }
+            "--public" => o.rpc = "public".into(),
             "--term" => {
                 o.term_minutes = it
                     .next()
@@ -344,6 +346,34 @@ fn address_of(k: &Keypair) -> Address {
 
 async fn connect(o: &Opts) -> KaspaRpcClient {
     let net = NetworkId::with_suffix(NetworkType::Testnet, o.net);
+    if o.rpc == "public" {
+        // A community public node, picked by the Kaspa resolver for this testnet.
+        let c = KaspaRpcClient::new(
+            WrpcEncoding::Borsh,
+            None,
+            Some(kaspa_wrpc_client::Resolver::default()),
+            Some(net),
+            None,
+        )
+        .unwrap_or_else(|e| die(&format!("resolver: {e}")));
+        let opts = ConnectOptions {
+            block_async_connect: true,
+            strategy: ConnectStrategy::Fallback,
+            url: None,
+            connect_timeout: Some(std::time::Duration::from_secs(20)),
+            retry_interval: None,
+        };
+        c.connect(Some(opts)).await.unwrap_or_else(|e| {
+            die(&format!(
+                "cannot reach a public testnet-{} node ({e}); try again, or run your own node",
+                o.net
+            ))
+        });
+        if let Some(u) = c.url() {
+            eprintln!("(using public node {u})");
+        }
+        return c;
+    }
     let c = KaspaRpcClient::new(WrpcEncoding::Borsh, Some(&o.rpc), None, Some(net), None)
         .unwrap_or_else(|e| die(&format!("bad rpc url: {e}")));
     let opts = ConnectOptions {
@@ -354,7 +384,7 @@ async fn connect(o: &Opts) -> KaspaRpcClient {
         retry_interval: None,
     };
     c.connect(Some(opts)).await.unwrap_or_else(|e| {
-        die(&format!("cannot reach your node at {} ({e}). Is kaspad running with --testnet --netsuffix={} --utxoindex --rpclisten-borsh=127.0.0.1:17210 ?", o.rpc, o.net))
+        die(&format!("cannot reach your node at {} ({e}). Is kaspad running with --testnet --netsuffix={} --utxoindex --rpclisten-borsh=127.0.0.1:17210 ? No node? Add --public", o.rpc, o.net))
     });
     c
 }
@@ -1061,7 +1091,7 @@ async fn main() {
             println!("  oracles-keygen | beacon-create <kas_usd> | beacon-update <kas_usd> | beacon-show");
             println!("  feebox-create | mint <mwatt> <kwh_usd> <kas_usd> | transfer <kaspatest:address> <mwatt> | redeem <kas_usd>");
             println!("  pool-create <mwatt> <kas> | buy <kas> | sell");
-            println!("  options: --rpc ws://127.0.0.1:17210   --net 10|12   --fee <sompi>   --term <minutes> (mint; default 1440)");
+            println!("  options: --public (use a community testnet node) | --rpc ws://127.0.0.1:17210   --net 10|12   --fee <sompi>   --term <minutes> (mint; default 1440)");
         }
     }
 }

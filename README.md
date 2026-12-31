@@ -66,7 +66,9 @@ MIT
 `mwatt-net` talks to **your own** Kaspa testnet node, signs transactions on your computer and
 submits them. Testnet only: its key file holds testnet coins and is never printed or committed.
 
-1. Run a node (rusty-kaspa release), Testnet-10 with Toccata:
+0. **No node of your own?** Add `--public` to every command: the Kaspa resolver connects you to a
+   community testnet node (e.g. `cargo run -p mwatt-net -- status --public`).
+1. Or run a node (rusty-kaspa release), Testnet-10 with Toccata:
    `kaspad --testnet --netsuffix=10 --utxoindex --rpclisten-borsh=127.0.0.1:17210`
 2. `cargo run -p mwatt-net -- status` (node version, network, synced?)
 3. `cargo run -p mwatt-net -- keygen` then `... -- address`, and get testnet KAS from a faucet.
