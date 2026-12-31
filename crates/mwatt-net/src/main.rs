@@ -11,8 +11,14 @@
 //!   mwatt-net balance                   your UTXOs and total
 //!   mwatt-net send <address> <kas>      send testnet KAS (signed here, submitted to your node)
 //!   mwatt-net budgets                   compute budgets this tool declares per covenant input
+//!   mwatt-net oracles-keygen            make 5 testnet oracle keys (you act as all five)
+//!   mwatt-net beacon-create <kas_usd>   put the price beacon on chain
+//!   mwatt-net beacon-update <kas_usd>   post a newer price (3 of 5 oracles sign)
+//!   mwatt-net beacon-show               what this folder's beacon holds
 //!
 //! Options: --rpc ws://127.0.0.1:17210 (your node's wRPC Borsh port), --net 10 | 12 (testnet).
+
+mod cov;
 
 use std::{fs, path::Path, process::exit};
 
@@ -36,6 +42,8 @@ use kaspa_wrpc_client::prelude::{ConnectOptions, ConnectStrategy, KaspaRpcClient
 use secp256k1::{Keypair, Message, Secp256k1, SecretKey};
 
 const KEY_FILE: &str = "mwatt-testnet.key";
+const ORACLE_FILE: &str = "mwatt-testnet-oracles.key";
+const BEACON_FILE: &str = "mwatt-testnet-beacon.txt";
 const SOMPI: u64 = 100_000_000;
 
 struct Opts {
@@ -88,6 +96,62 @@ fn load_key() -> Keypair {
     let bytes = hex::decode(hex_key.trim()).unwrap_or_else(|_| die("key file is damaged"));
     let sk = SecretKey::from_slice(&bytes).unwrap_or_else(|_| die("key file is damaged"));
     Keypair::from_secret_key(&Secp256k1::new(), &sk)
+}
+
+fn load_oracles() -> Vec<Keypair> {
+    let t = fs::read_to_string(ORACLE_FILE)
+        .unwrap_or_else(|_| die("no oracle file - run `mwatt-net oracles-keygen` first"));
+    t.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let sk = SecretKey::from_slice(
+                &hex::decode(l.trim()).unwrap_or_else(|_| die("oracle file is damaged")),
+            )
+            .unwrap_or_else(|_| die("oracle file is damaged"));
+            Keypair::from_secret_key(&Secp256k1::new(), &sk)
+        })
+        .collect()
+}
+
+/// Beacon state: covenant id, outpoint, price, DAA.
+fn load_beacon() -> (kaspa_hashes::Hash, TransactionOutpoint, i64, i64) {
+    let t = fs::read_to_string(BEACON_FILE)
+        .unwrap_or_else(|_| die("no beacon yet - run `mwatt-net beacon-create <kas_usd>`"));
+    let v: Vec<&str> = t.split_whitespace().collect();
+    let h = |x: &str| kaspa_hashes::Hash::from_bytes(hex::decode(x).unwrap().try_into().unwrap());
+    (
+        h(v[0]),
+        TransactionOutpoint::new(h(v[1]), v[2].parse().unwrap()),
+        v[3].parse().unwrap(),
+        v[4].parse().unwrap(),
+    )
+}
+
+fn save_beacon(id: kaspa_hashes::Hash, op: TransactionOutpoint, p: i64, d: i64) {
+    fs::write(
+        BEACON_FILE,
+        format!(
+            "{} {} {} {} {}\n",
+            hex::encode(id.as_bytes()),
+            hex::encode(op.transaction_id.as_bytes()),
+            op.index,
+            p,
+            d
+        ),
+    )
+    .unwrap_or_else(|e| die(&format!("cannot save beacon state: {e}")));
+}
+
+fn price_arg(o: &Opts, i: usize) -> i64 {
+    let usd: f64 = o
+        .args
+        .get(i)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| die("give the KAS price in US dollars, e.g. 0.045"));
+    if !(usd > 0.0 && usd < 1000.0) {
+        die("price out of range");
+    }
+    (1e8 / usd).round() as i64
 }
 
 fn address_of(k: &Keypair) -> Address {
@@ -334,6 +398,95 @@ async fn main() {
                 .unwrap_or_else(|e| die(&format!("node refused: {e}")));
             println!("sent {kas} KAS - transaction {id}");
         }
+        Some("oracles-keygen") => {
+            if Path::new(ORACLE_FILE).exists() {
+                die("mwatt-testnet-oracles.key already exists - not overwriting it");
+            }
+            let mut lines = String::new();
+            for _ in 0..5 {
+                let (sk, _) = Secp256k1::new().generate_keypair(&mut secp256k1::rand::thread_rng());
+                lines += &format!("{}\n", hex::encode(sk.secret_bytes()));
+            }
+            fs::write(ORACLE_FILE, lines).unwrap_or_else(|e| die(&format!("cannot write: {e}")));
+            println!(
+                "5 testnet oracle keys saved to {ORACLE_FILE} (you act as all five; 3 must sign)."
+            );
+        }
+        Some("beacon-create") => {
+            if Path::new(BEACON_FILE).exists() {
+                die("a beacon already exists here (mwatt-testnet-beacon.txt)");
+            }
+            let p = price_arg(&o, 1);
+            let k = load_key();
+            let keys: Vec<[u8; 32]> = load_oracles().iter().map(cov::xonly).collect();
+            let c = connect(&o).await;
+            let d = c
+                .get_server_info()
+                .await
+                .unwrap_or_else(|e| die(&format!("{e}")))
+                .virtual_daa_score as i64;
+            let u = utxos_of(&c, &address_of(&k)).await;
+            let (tx, _, id) =
+                cov::build_beacon_create(&k, &u, &keys, p, d).unwrap_or_else(|e| die(&e));
+            let txid = c
+                .submit_transaction(RpcTransaction::from(&tx), false)
+                .await
+                .unwrap_or_else(|e| die(&format!("node refused: {e}")));
+            save_beacon(id, TransactionOutpoint::new(txid, 0), p, d);
+            println!(
+                "beacon created: covenant id {}  tx {txid}  price {p} sompi/USD at DAA {d}",
+                hex::encode(id.as_bytes())
+            );
+        }
+        Some("beacon-update") => {
+            let p = price_arg(&o, 1);
+            let (id, op, old_p, old_d) = load_beacon();
+            let k = load_key();
+            let oracles = load_oracles();
+            let keys: Vec<[u8; 32]> = oracles.iter().map(cov::xonly).collect();
+            let c = connect(&o).await;
+            let d = c
+                .get_server_info()
+                .await
+                .unwrap_or_else(|e| die(&format!("{e}")))
+                .virtual_daa_score as i64;
+            let entry = UtxoEntry::new(
+                cov::BEACON_KAS,
+                mwatt_covenant::beacon::beacon_spk(&keys, cov::ORACLE_THRESHOLD, old_p, old_d),
+                0,
+                false,
+                Some(id),
+            );
+            let u = utxos_of(&c, &address_of(&k)).await;
+            let (tx, _) = cov::build_beacon_update(
+                &k,
+                &u,
+                &oracles,
+                &[0, 1, 2],
+                &(op, entry),
+                (old_p, old_d),
+                p,
+                d,
+            )
+            .unwrap_or_else(|e| die(&e));
+            let txid = c
+                .submit_transaction(RpcTransaction::from(&tx), false)
+                .await
+                .unwrap_or_else(|e| die(&format!("node refused: {e}")));
+            save_beacon(id, TransactionOutpoint::new(txid, 0), p, d);
+            println!("beacon updated: tx {txid}  price {p} sompi/USD at DAA {d}");
+        }
+        Some("beacon-show") => {
+            let (id, op, p, d) = load_beacon();
+            println!(
+                "beacon {}  at {}:{}  price {} sompi/USD (KAS ${:.5}) at DAA {d}",
+                hex::encode(id.as_bytes()),
+                op.transaction_id,
+                op.index,
+                p,
+                1e8 / p as f64
+            );
+        }
         Some("budgets") => {
             println!("Compute budget declared per covenant input = 2 + 10 x signatures checked");
             println!(
@@ -354,6 +507,7 @@ async fn main() {
         _ => {
             println!("mwatt-net - M-watt testnet tool (TESTNET ONLY)\n");
             println!("  keygen | address | status | balance | send <address> <kas> | budgets");
+            println!("  oracles-keygen | beacon-create <kas_usd> | beacon-update <kas_usd> | beacon-show");
             println!("  options: --rpc ws://127.0.0.1:17210   --net 10|12   --fee <sompi>");
         }
     }

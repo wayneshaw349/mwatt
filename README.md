@@ -72,6 +72,12 @@ submits them. Testnet only: its key file holds testnet coins and is never printe
 3. `cargo run -p mwatt-net -- keygen` then `... -- address`, and get testnet KAS from a faucet.
 4. `cargo run -p mwatt-net -- balance`, `... -- send <kaspatest:address> <kas>`
 5. `cargo run -p mwatt-net -- budgets` shows the compute budget declared per covenant input.
+6. Price beacon: `... -- oracles-keygen` (5 local testnet oracle keys; you act as all five),
+   `... -- beacon-create 0.045` (KAS price in USD), `... -- beacon-update 0.044` (3 of 5 sign,
+   the DAA must move forward), `... -- beacon-show`.
+
+Every covenant transaction `mwatt-net` builds is first run through rusty-kaspa's script engine
+under the real compute-budget limits in its tests, so the node should see only valid spends.
 
 **Compute budgets.** After Toccata every version-1 input declares a compute budget; the engine
 may use `budget x 10,000` script units plus 9,999 free. A signature check costs about 100,000
