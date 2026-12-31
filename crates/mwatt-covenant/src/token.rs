@@ -35,8 +35,27 @@ use kaspa_txscript::serialize_i64;
 
 pub const KIND_KEY: i64 = 1;
 pub const KIND_COVENANT: i64 = 2;
-/// push32 owner + push8 units + kind opcode.
-pub const HEADER_LEN: usize = 1 + 32 + 1 + 8 + 1;
+/// push32 owner + push8 units + kind opcode + push32 miner key + push8 fee rate.
+pub const HEADER_LEN: usize = 1 + 32 + 1 + 8 + 1 + 1 + 32 + 1 + 8;
+/// Offsets inside the redeem script of the vault-wide terms (miner key push + rate push).
+const TERMS_AT: i64 = 43;
+const MINER_KEY_AT: i64 = 44;
+const RATE_AT: i64 = 77;
+
+/// Terms shared by every token of one vault: the backing miner's x-only key (paid the usage fee)
+/// and the fee in sompi per 1,000 units moved (0.01% of the units' KAS value at mint).
+#[derive(Clone, Copy, Debug)]
+pub struct TokenTerms {
+    pub miner_key: [u8; 32],
+    pub fee_per_1000_units: i64,
+}
+impl TokenTerms {
+    /// No usage fee (used in tests of other rules).
+    pub const NONE: TokenTerms = TokenTerms {
+        miner_key: [0u8; 32],
+        fee_per_1000_units: 0,
+    };
+}
 /// Offset of the units bytes inside the redeem script.
 const UNITS_AT: i64 = 34;
 /// Most M-watt inputs one transaction may merge.
@@ -45,7 +64,9 @@ pub const MAX_INPUTS: i64 = 3;
 fn body_with_len(body_len: i64) -> Result<Vec<u8>, ScriptBuilderError> {
     let redeem_len = HEADER_LEN as i64 + body_len;
     let mut b = ScriptBuilder::new();
-    // Entry: sig oB uB kB oA uA kA n owner_in units_in kind_in
+    // Entry: sig oB uB kB oA uA kA n owner_in units_in kind_in miner_key rate
+    // The terms are read later from our own script bytes; drop the pushed copies.
+    b.add_op(Op2Drop)?;
     // ---- A. authorize this input ----
     b.add_i64(KIND_KEY)?.add_op(OpNumEqual)?;
     b.add_op(OpIf)?;
@@ -84,35 +105,59 @@ fn body_with_len(body_len: i64) -> Result<Vec<u8>, ScriptBuilderError> {
         .add_i64(MAX_INPUTS + 1)?
         .add_op(OpLessThan)?
         .add_op(OpVerify)?;
+    b.add_i64(0)?; // key_in: units held by key-owned inputs (the usage-fee base on the way in)
     for k in 0..MAX_INPUTS {
-        b.add_i64(2)?
+        b.add_i64(3)?
             .add_op(OpPick)?
             .add_op(OpCovInputCount)?
             .add_i64(k)?
             .add_op(OpGreaterThan)?;
         b.add_op(OpIf)?;
-        b.add_i64(2)?
+        b.add_i64(3)?
             .add_op(OpPick)?
             .add_i64(k)?
             .add_op(OpCovInputIdx)?; // idx of k-th M-watt input
-                                     // Its redeem script is the tail of its signature script; read the units from the header.
+                                     // Its redeem script is the tail of its signature script: read its kind and units.
         b.add_op(OpDup)?
+            .add_op(OpDup)?
+            .add_op(OpTxInputScriptSigLen)?
+            .add_i64(redeem_len - 42)?
+            .add_op(OpSub)?;
+        b.add_op(OpDup)?
+            .add_i64(1)?
+            .add_op(OpAdd)?
+            .add_op(OpTxInputScriptSigSubstr)?;
+        b.add_data(&[0x51])?.add_op(OpEqual)?; // key-owned?
+        b.add_op(OpSwap)?
+            .add_op(OpDup)?
             .add_op(OpTxInputScriptSigLen)?
             .add_i64(redeem_len - UNITS_AT)?
             .add_op(OpSub)?;
-        b.add_op(OpDup)?.add_i64(8)?.add_op(OpAdd)?;
-        b.add_op(OpTxInputScriptSigSubstr)?.add_op(OpBin2Num)?;
+        b.add_op(OpDup)?
+            .add_i64(8)?
+            .add_op(OpAdd)?
+            .add_op(OpTxInputScriptSigSubstr)?
+            .add_op(OpBin2Num)?;
         b.add_op(OpDup)?
             .add_i64(0)?
             .add_op(OpGreaterThan)?
             .add_op(OpVerify)?;
-        b.add_op(OpAdd)?;
+        // total += u ; key_in += iskey * u
+        b.add_op(OpTuck)?
+            .add_op(OpMul)?
+            .add_op(OpRot)?
+            .add_op(OpAdd)?;
+        b.add_op(OpSwap)?
+            .add_op(OpRot)?
+            .add_op(OpAdd)?
+            .add_op(OpSwap)?;
         b.add_op(OpEndIf)?;
     }
-    // Stack: sig oB uB kB oA uA kA n ID B total
-    //   depths: total0 B1 ID2 n3 kA4 uA5 oA6 kB7 uB8 oB9 sig10
-    // ---- Burn (n == 0): no M-watt outputs at all. Harmless by itself (only owners can burn their
-    //      own units); a vault pays out only for units burned in the same transaction. ----
+    b.add_op(OpToAltStack)?; // key_in
+                             // Stack: sig oB uB kB oA uA kA n ID B total
+                             //   depths: total0 B1 ID2 n3 kA4 uA5 oA6 kB7 uB8 oB9 sig10
+                             // ---- Burn (n == 0): no M-watt outputs at all. Harmless by itself (only owners can burn their
+                             //      own units); a vault pays out only for units burned in the same transaction. ----
     b.add_i64(3)?
         .add_op(OpPick)?
         .add_i64(0)?
@@ -124,6 +169,7 @@ fn body_with_len(body_len: i64) -> Result<Vec<u8>, ScriptBuilderError> {
         .add_i64(0)?
         .add_op(OpNumEqualVerify)?;
     b.add_op(OpDrop)?;
+    b.add_op(OpFromAltStack)?.add_op(OpDrop)?; // no usage fee on burns
     b.add_op(OpElse)?;
     // ---- D. outputs ----
     b.add_i64(2)?
@@ -132,13 +178,13 @@ fn body_with_len(body_len: i64) -> Result<Vec<u8>, ScriptBuilderError> {
         .add_i64(4)?
         .add_op(OpPick)?
         .add_op(OpNumEqualVerify)?;
-    check_output(&mut b, 0, 6, 5, 4)?;
+    check_output(&mut b, 0, 6, 5, 4, redeem_len)?;
     b.add_i64(3)?
         .add_op(OpPick)?
         .add_i64(2)?
         .add_op(OpNumEqual)?;
     b.add_op(OpIf)?;
-    check_output(&mut b, 1, 9, 8, 7)?;
+    check_output(&mut b, 1, 9, 8, 7, redeem_len)?;
     b.add_i64(5)?
         .add_op(OpPick)?
         .add_i64(9)?
@@ -150,6 +196,62 @@ fn body_with_len(body_len: i64) -> Result<Vec<u8>, ScriptBuilderError> {
         .add_i64(1)?
         .add_op(OpNumEqualVerify)?; // n must be 1 or 2
     b.add_i64(5)?.add_op(OpPick)?; // uA
+    b.add_op(OpEndIf)?;
+    // ---- Usage fee to the backing miner: base = max(key-owned units in, key-owned units out);
+    //      fee = base x rate / 1000, paid by the LAST output to the miner's key. ----
+    //   depths: sumOut0 total1 B2 ID3 n4 kA5 uA6 oA7 kB8 uB9 oB10 sig11
+    b.add_i64(5)?
+        .add_op(OpPick)?
+        .add_i64(1)?
+        .add_op(OpNumEqual)?
+        .add_i64(7)?
+        .add_op(OpPick)?
+        .add_op(OpMul)?;
+    b.add_i64(9)?
+        .add_op(OpPick)?
+        .add_i64(1)?
+        .add_op(OpNumEqual)?
+        .add_i64(11)?
+        .add_op(OpPick)?
+        .add_op(OpMul)?;
+    b.add_op(OpAdd)?.add_op(OpFromAltStack)?.add_op(OpMax)?;
+    b.add_op(OpTxInputIndex)?
+        .add_op(OpDup)?
+        .add_op(OpTxInputScriptSigLen)?
+        .add_i64(redeem_len - RATE_AT)?
+        .add_op(OpSub)?;
+    b.add_op(OpDup)?
+        .add_i64(8)?
+        .add_op(OpAdd)?
+        .add_op(OpTxInputScriptSigSubstr)?
+        .add_op(OpBin2Num)?;
+    b.add_op(OpMul)?.add_i64(1000)?.add_op(OpDiv)?;
+    b.add_op(OpDup)?.add_i64(0)?.add_op(OpGreaterThan)?;
+    b.add_op(OpIf)?;
+    b.add_data(&[0x00, 0x00, 0x20])?;
+    b.add_op(OpTxInputIndex)?
+        .add_op(OpDup)?
+        .add_op(OpTxInputScriptSigLen)?
+        .add_i64(redeem_len - MINER_KEY_AT)?
+        .add_op(OpSub)?;
+    b.add_op(OpDup)?
+        .add_i64(32)?
+        .add_op(OpAdd)?
+        .add_op(OpTxInputScriptSigSubstr)?
+        .add_op(OpCat)?;
+    b.add_data(&[0xac])?.add_op(OpCat)?;
+    b.add_op(OpTxOutputCount)?
+        .add_i64(1)?
+        .add_op(OpSub)?
+        .add_op(OpTxOutputSpk)?
+        .add_op(OpEqualVerify)?;
+    b.add_op(OpTxOutputCount)?
+        .add_i64(1)?
+        .add_op(OpSub)?
+        .add_op(OpTxOutputAmount)?;
+    b.add_op(OpLessThanOrEqual)?.add_op(OpVerify)?;
+    b.add_op(OpElse)?;
+    b.add_op(OpDrop)?;
     b.add_op(OpEndIf)?;
     // ---- E. conservation ----
     b.add_op(OpNumEqualVerify)?;
@@ -170,6 +272,7 @@ fn check_output(
     od: i64,
     ud: i64,
     kd: i64,
+    redeem_len: i64,
 ) -> Result<(), ScriptBuilderError> {
     // units > 0, kind is 1 or 2
     b.add_i64(ud)?
@@ -198,6 +301,17 @@ fn check_output(
         .add_op(OpPick)?
         .add_i64(0x50)?
         .add_op(OpAdd)?
+        .add_op(OpCat)?;
+    // ...followed by the same vault terms as this token (miner key push + rate push).
+    b.add_op(OpTxInputIndex)?
+        .add_op(OpDup)?
+        .add_op(OpTxInputScriptSigLen)?
+        .add_i64(redeem_len - TERMS_AT)?
+        .add_op(OpSub)?;
+    b.add_op(OpDup)?
+        .add_i64(42)?
+        .add_op(OpAdd)?
+        .add_op(OpTxInputScriptSigSubstr)?
         .add_op(OpCat)?;
     // spk = 00 00 | aa 20 blake2b(header || B) 87
     b.add_i64(2)?
@@ -238,19 +352,50 @@ pub fn body() -> Vec<u8> {
     }
 }
 
-/// Redeem script of a token UTXO.
-pub fn token_redeem(owner: &[u8; 32], units: i64, kind: i64) -> Vec<u8> {
+/// Redeem script of a token UTXO with the given vault terms.
+pub fn token_redeem_with(owner: &[u8; 32], units: i64, kind: i64, terms: &TokenTerms) -> Vec<u8> {
     let mut r = vec![0x20];
     r.extend_from_slice(owner);
     r.push(0x08);
     r.extend_from_slice(&serialize_i64(units, Some(8)).unwrap());
     r.push(0x50 + kind as u8);
+    r.push(0x20);
+    r.extend_from_slice(&terms.miner_key);
+    r.push(0x08);
+    r.extend_from_slice(&serialize_i64(terms.fee_per_1000_units, Some(8)).unwrap());
     r.extend(body());
     r
 }
 
+pub fn token_spk_with(
+    owner: &[u8; 32],
+    units: i64,
+    kind: i64,
+    terms: &TokenTerms,
+) -> ScriptPublicKey {
+    pay_to_script_hash_script(&token_redeem_with(owner, units, kind, terms))
+}
+
+/// Redeem script with no usage fee.
+pub fn token_redeem(owner: &[u8; 32], units: i64, kind: i64) -> Vec<u8> {
+    token_redeem_with(owner, units, kind, &TokenTerms::NONE)
+}
+
 pub fn token_spk(owner: &[u8; 32], units: i64, kind: i64) -> ScriptPublicKey {
-    pay_to_script_hash_script(&token_redeem(owner, units, kind))
+    token_spk_with(owner, units, kind, &TokenTerms::NONE)
+}
+
+/// Usage fee (sompi) for moving `units` under `terms`, as the script computes it.
+pub fn usage_fee(units: i64, terms: &TokenTerms) -> i64 {
+    units * terms.fee_per_1000_units / 1000
+}
+
+/// The miner's fee address (pay-to-pubkey of the miner key).
+pub fn miner_fee_spk(terms: &TokenTerms) -> ScriptPublicKey {
+    let mut s = vec![0x20];
+    s.extend_from_slice(&terms.miner_key);
+    s.push(0xac);
+    ScriptPublicKey::from_vec(0, s)
 }
 
 /// One token output: (owner, units, kind).

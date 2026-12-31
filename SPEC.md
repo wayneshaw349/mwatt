@@ -133,8 +133,13 @@ per vault, and more oracle signers; a ZK proof only once Kaspa has a sound, hash
 
 ## 11b. M-watt token v2 (`mwatt-covenant::token`)
 
-Each token UTXO: P2SH of `<owner, 32 bytes> <units, 8 bytes> <kind: OP_1 | OP_2> BODY`, carrying
-the M-watt covenant id (KIP-20).
+Each token UTXO: P2SH of `<owner, 32 bytes> <units, 8 bytes> <kind: OP_1 | OP_2> <miner key, 32
+bytes> <fee rate, 8 bytes> BODY`, carrying the M-watt covenant id (KIP-20). The miner key and fee
+rate are the vault's terms, copied unchanged into every output.
+
+- **Usage fee:** every transfer (not burns) pays `max(key-owned units in, key-owned units out) x
+  rate / 1000` sompi to the backing miner (pay-to-pubkey of the miner key) as the transaction's
+  last output. Pool-owned reserves are not charged; the trader's side of a swap is.
 
 - Kind 1 (key-owned): spending needs the owner's Schnorr signature.
 - Kind 2 (covenant-owned): owner is a covenant id; spending needs an input of that covenant in the
