@@ -99,6 +99,27 @@ fn run(market: &dyn Fn(u64) -> f64, voted: &dyn Fn(u64) -> f64) -> Result {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "odds") {
+        println!(
+            "Odds a miner backing $100 every day ends behind (real engine, KAS swings ~5%/day)\n"
+        );
+        for (name, mv, days, runs) in [
+            ("1 month, KAS -15%", -0.15, 30u64, 200u64),
+            ("1 month, flat", 0.0, 30, 200),
+            ("3 months, KAS -40%", -0.40, 90, 150),
+            ("3 months, flat", 0.0, 90, 150),
+            ("3 months, KAS +40%", 0.40, 90, 150),
+            ("1 year, KAS -84%", -0.84, 365, 80),
+            ("1 year, flat", 0.0, 365, 80),
+            ("1 year, KAS +100%", 1.0, 365, 80),
+        ] {
+            let res: Vec<f64> = (0..runs).map(|s| period(s + 1000, mv, days).0).collect();
+            let losing = res.iter().filter(|r| **r < 0.0).count() as f64 / runs as f64 * 100.0;
+            let avg = res.iter().sum::<f64>() / runs as f64;
+            println!("{name:<20} chance of a loss {losing:>4.0}%   average {avg:+.1} per $100 backed daily");
+        }
+        return;
+    }
     if std::env::args().any(|a| a == "quarter") {
         println!("Three months on the real engine: $100 minted daily, one term each, KAS swings ~5%/day\n");
         for (name, mv) in [("KAS falls 40% in 3 months", -0.40), ("Flat 3 months", 0.0)] {
