@@ -99,6 +99,18 @@ fn run(market: &dyn Fn(u64) -> f64, voted: &dyn Fn(u64) -> f64) -> Result {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "quarter") {
+        println!("Three months on the real engine: $100 minted daily, one term each, KAS swings ~5%/day\n");
+        for (name, mv) in [("KAS falls 40% in 3 months", -0.40), ("Flat 3 months", 0.0)] {
+            let runs: Vec<(f64, f64)> = (0..60).map(|s| period(s + 1, mv, 90)).collect();
+            let m = runs.iter().map(|r| r.0).sum::<f64>() / runs.len() as f64;
+            let u = runs.iter().map(|r| r.1).sum::<f64>() / runs.len() as f64;
+            let mut ms: Vec<f64> = runs.iter().map(|r| r.0).collect();
+            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("{name}: miner ${m:+.1} per $100 backed daily (bad luck ${:+.1}) | user keeps ${u:.2} per $100 per term", ms[runs.len() / 10]);
+        }
+        return;
+    }
     if std::env::args().any(|a| a == "year") {
         year_report();
         return;
@@ -156,7 +168,12 @@ impl Rng {
 /// $100 of kWh value minted every day for a year, one term each, no rollover.
 /// Returns (miner $ result per $100 backed daily, average user $ kept per $100 per term).
 pub fn year(seed: u64, total_move: f64) -> (f64, f64) {
-    let (kwh, sig, days) = (0.045, 0.05, 365u64);
+    period(seed, total_move, 365)
+}
+
+/// Same as `year` over any number of days.
+pub fn period(seed: u64, total_move: f64, days: u64) -> (f64, f64) {
+    let (kwh, sig) = (0.045, 0.05);
     let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
     let hours = days * 24;
     let sh = sig / 24f64.sqrt();
