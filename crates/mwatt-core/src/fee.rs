@@ -96,18 +96,40 @@ pub fn days_cheaper_than_usdt(quote_ppm: Ppm) -> f64 {
 pub const BEAR_DRAWDOWN: f64 = 0.20;
 /// The default quote starts rising once KAS is 10% below that high.
 pub const CREEP_START: f64 = 0.10;
-/// Default quote in a bear: 0.3% a day, about 9% a month.
-pub const BEAR_QUOTE_PPM: Ppm = 3_000;
+/// Default quote in a moderate bear (20% below the high): about 6.5% a month, near the miner's
+/// break-even in a -60% year and still under a one-day USDT round trip.
+pub const BEAR_QUOTE_PPM: Ppm = 2_167;
+/// A deep bear: KAS 40% below its 90-day high, where the default reaches its ceiling.
+pub const DEEP_BEAR_DRAWDOWN: f64 = 0.40;
+/// Default quote in a deep bear: 0.3% a day, about 9% a month.
+pub const DEEP_BEAR_QUOTE_PPM: Ppm = 3_000;
 
-/// The default miner quote. It sits at the minimum (`fee_ppm`) and creeps up as KAS falls from
-/// its 90-day high: from 10% down it rises in a straight line to 0.3% a day (about 9% a month)
-/// at 20% down (a bear), and stays there while the bear lasts. Miners may quote lower or higher;
-/// never below the minimum.
+/// The default miner quote for KAS `drawdown` below its 90-day high, never below `floor`: the
+/// minimum until 10% down, rising in a straight line to about 6.5% a month at 20% down (a
+/// moderate bear), then on to 0.3% a day (about 9% a month) at 40% down (a deep bear).
+pub fn default_quote_for(drawdown: f64, floor: Ppm) -> Ppm {
+    let ramp = |d0: f64, d1: f64, a: f64, b: f64| {
+        a + ((drawdown - d0) / (d1 - d0)).clamp(0.0, 1.0) * (b - a).max(0.0)
+    };
+    let f = floor as f64;
+    let q = if drawdown <= BEAR_DRAWDOWN {
+        ramp(CREEP_START, BEAR_DRAWDOWN, f, BEAR_QUOTE_PPM as f64)
+    } else {
+        let start = (BEAR_QUOTE_PPM as f64).max(f);
+        ramp(
+            BEAR_DRAWDOWN,
+            DEEP_BEAR_DRAWDOWN,
+            start,
+            DEEP_BEAR_QUOTE_PPM as f64,
+        )
+    };
+    (q.round() as Ppm).max(floor)
+}
+
+/// The default miner quote from price statistics (see `default_quote_for`). Miners may quote
+/// lower or higher; never below the minimum.
 pub fn default_quote_ppm(s: &Stats, used: MicroUnits, offered: MicroUnits) -> Ppm {
-    let floor = fee_ppm(s.trend, used, offered);
-    let x = ((s.drawdown_90d - CREEP_START) / (BEAR_DRAWDOWN - CREEP_START)).clamp(0.0, 1.0);
-    let creep = floor as f64 + x * (BEAR_QUOTE_PPM as f64 - floor as f64).max(0.0);
-    (creep.round() as Ppm).max(floor)
+    default_quote_for(s.drawdown_90d, fee_ppm(s.trend, used, offered))
 }
 
 /// Standard errors of noise a fall must exceed before the trend fee applies.
@@ -213,7 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn default_quote_creeps_from_the_minimum_to_9_percent_a_month_in_a_bear() {
+    fn default_quote_creeps_to_6_5_percent_in_a_moderate_bear_and_9_in_a_deep_one() {
         let mut c = flat(70);
         let mut p = *c.last().unwrap() as f64;
         for _ in 0..30 {
@@ -221,12 +243,16 @@ mod tests {
             c.push(p as NanoUsd);
         }
         let s = stats(&c);
-        // KAS 45% below its high: a bear, so the default is 9% a month (0.3% a day).
-        assert!(s.drawdown_90d > BEAR_DRAWDOWN);
+        // KAS 45% below its high: a deep bear, so the default is 9% a month (0.3% a day).
+        assert!(s.drawdown_90d > DEEP_BEAR_DRAWDOWN);
         assert_eq!(
             default_quote_ppm(&s, 500, 500),
-            BEAR_QUOTE_PPM.max(fee_ppm(s.trend, 500, 500))
+            DEEP_BEAR_QUOTE_PPM.max(fee_ppm(s.trend, 500, 500))
         );
+        // 20% down: a moderate bear, about 6.5% a month; 30% down: halfway to 9%.
+        assert_eq!(default_quote_for(0.20, 750), 2_167);
+        assert_eq!(default_quote_for(0.30, 750), 2_584);
+        assert_eq!(default_quote_for(0.05, 750), 750);
         // Calm market: the default is the minimum.
         let calm = stats(&flat(91));
         assert_eq!(

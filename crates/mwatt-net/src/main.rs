@@ -183,16 +183,13 @@ fn beacon_floor() -> i64 {
         .unwrap_or(0)
 }
 
-/// The default miner quote: the minimum, creeping up as KAS falls from its 90-day high, to 0.3% a
-/// day (about 9% a month) at 20% down, a bear (`mwatt_core::fee::default_quote_ppm`). On testnet,
+/// The default miner quote: the minimum, creeping up as KAS falls from its 90-day high, to about
+/// 6.5% a month at 20% down (moderate bear) and 9% a month at 40% down (deep bear)
+/// (`mwatt_core::fee::default_quote_for`). On testnet,
 /// where there is no price history, give the fall with `--drawdown <percent below the high>`.
 fn default_quote(o: &Opts) -> i64 {
-    use mwatt_core::fee::*;
-    let floor = beacon_floor().max(fee_ppm(0.0, 1, 1) as i64);
-    let x =
-        ((o.drawdown_pct / 100.0 - CREEP_START) / (BEAR_DRAWDOWN - CREEP_START)).clamp(0.0, 1.0);
-    let q = floor as f64 + x * (BEAR_QUOTE_PPM as f64 - floor as f64).max(0.0);
-    (q.round() as i64).max(floor)
+    let floor = beacon_floor().max(mwatt_core::fee::fee_ppm(0.0, 1, 1) as i64);
+    mwatt_core::fee::default_quote_for(o.drawdown_pct / 100.0, floor as _) as i64
 }
 
 /// Show a miner how his quote compares with a holder's alternative, a USDT round trip.
