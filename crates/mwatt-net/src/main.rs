@@ -53,6 +53,8 @@ const ORACLE_FILE: &str = "mwatt-testnet-oracles.key";
 const BEACON_FILE: &str = "mwatt-testnet-beacon.txt";
 const STATE_FILE: &str = "mwatt-testnet-state.txt";
 const SOMPI: u64 = 100_000_000;
+/// Minimum relay fee rate nodes require (sompi per gram of mass).
+const MIN_FEE_PER_GRAM: u64 = 100;
 
 struct Opts {
     rpc: String,
@@ -431,7 +433,8 @@ fn entries_for(tx: &Transaction, utxos: &[(TransactionOutpoint, UtxoEntry)]) -> 
         .collect()
 }
 
-/// Fee for a transaction at the minimum rate (1 sompi per gram of its heaviest mass), plus 10%.
+/// Fee for a transaction at the network's minimum rate (100 sompi per gram of its heaviest mass,
+/// as Testnet-10 nodes enforce), plus 10%.
 /// Refuses transactions over the 100,000 standard mass limit (e.g. outputs too small, KIP-9).
 pub fn required_fee(tx: &Transaction, entries: &[UtxoEntry]) -> Result<u64, String> {
     use kaspa_consensus_core::{
@@ -450,7 +453,7 @@ pub fn required_fee(tx: &Transaction, entries: &[UtxoEntry]) -> Result<u64, Stri
             "transaction too heavy ({mass} mass > 100,000): an output is too small (Kaspa KIP-9)"
         ));
     }
-    Ok(mass + mass / 10)
+    Ok(mass * MIN_FEE_PER_GRAM * 11 / 10)
 }
 
 fn build_send_with_fee(
@@ -1138,7 +1141,7 @@ mod tests {
         let tx = build_send(&k, &utxos, &to, 4 * SOMPI, 0).unwrap();
         assert_eq!(tx.outputs[0].value, 4 * SOMPI);
         let fee = 5 * SOMPI - tx.outputs.iter().map(|o| o.value).sum::<u64>();
-        assert!(fee > 1_000 && fee < 100_000, "fee {fee}");
+        assert!(fee > 100_000 && fee < 10_000_000, "fee {fee}");
         let entries: Vec<UtxoEntry> = utxos.iter().map(|u| u.1.clone()).collect();
         let ptx = PopulatedTransaction::new(&tx, entries.clone());
         for i in 0..tx.inputs.len() {
