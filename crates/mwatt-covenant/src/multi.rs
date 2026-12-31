@@ -20,8 +20,14 @@
 //!   output 1 pays the miner the remainder.
 //!
 //! `units` are thousandths of an M-watt; `kwh_micro_usd` is the term's kWh price in micro-dollars.
-//! Early close and on-chain-enforced minting come in later versions; for now wallets check at
-//! mint that the vault's `T` and `outstanding` match the tokens created with it.
+//! **Early close** (path 0, `crate::PATH_EARLY_CLOSE`): before the term ends, holders may redeem
+//! the same way at the current price-beacon price (the beacon is the transaction's last input,
+//! spent and recreated) whenever that price shows the whole vault backed at or below 110%. Each
+//! early redeemer gets the same `min(owed, pro-rata share)`, so no one is paid ahead of others.
+//! The miner's remainder still goes out with the last redemption.
+//!
+//! On-chain-enforced minting comes in a later version; for now wallets check at mint that the
+//! vault's `T` and `outstanding` match the tokens created with it.
 
 use kaspa_consensus_core::tx::ScriptPublicKey;
 use kaspa_txscript::opcodes::codes::*;
@@ -44,6 +50,10 @@ pub struct MultiVaultTerms {
     pub fee_max: i64,
     pub oracle_keys: Vec<[u8; 32]>,
     pub oracle_threshold: usize,
+    /// DAA score at which the vault opened (oldest beacon price accepted for early close).
+    pub opened_at: i64,
+    /// Covenant id of the price beacon (see `beacon`).
+    pub beacon_id: [u8; 32],
 }
 
 fn spk_bytes(spk: &ScriptPublicKey) -> Vec<u8> {
@@ -65,21 +75,23 @@ fn rest_with_len(
     token_redeem_len: i64,
 ) -> Result<Vec<u8>, ScriptBuilderError> {
     let mut b = ScriptBuilder::new();
-    // Entry: P D sig_{n-1} .. sig_0 T O
+    // Entry: P D sig_{n-1} .. sig_0 path T O
     let n = t.oracle_keys.len() as i64;
+    let redeem_len = HEADER_LEN as i64 + rest_len;
     b.add_op(OpTxInputIndex)?
         .add_i64(0)?
         .add_op(OpNumEqualVerify)?;
     b.add_op(OpToAltStack)?.add_op(OpToAltStack)?; // alt: O T
-                                                   // Price for exactly the term end, and the transaction may not predate it.
+                                                   // The transaction may not predate the price.
+    b.add_i64(n + 1)?
+        .add_op(OpPick)?
+        .add_op(OpCheckLockTimeVerify)?;
+    b.add_op(OpIf)?;
+    // ---- Expiry: oracle signatures over the price for exactly ENDS_AT. ----
     b.add_i64(n)?
         .add_op(OpPick)?
         .add_i64(t.ends_at)?
         .add_op(OpNumEqualVerify)?;
-    b.add_i64(n)?
-        .add_op(OpPick)?
-        .add_op(OpCheckLockTimeVerify)?;
-    // H = blake2b(P8 || D8); threshold of oracle signatures.
     b.add_i64(n + 1)?
         .add_op(OpPick)?
         .add_i64(8)?
@@ -90,6 +102,82 @@ fn rest_with_len(
         .add_op(OpNum2Bin)?;
     b.add_op(OpCat)?.add_op(OpBlake2b)?;
     crate::oracle_threshold_check(&mut b, &t.oracle_keys, t.oracle_threshold)?;
+    b.add_op(OpElse)?;
+    // ---- Early close: P and D are the current beacon's (the LAST input, spent and recreated),
+    //      from after opening, and the whole vault is backed at or below 110%. ----
+    let bl = crate::beacon::beacon_len(&t.oracle_keys, t.oracle_threshold) as i64;
+    b.add_op(OpTxInputCount)?.add_i64(1)?.add_op(OpSub)?;
+    b.add_op(OpDup)?
+        .add_op(OpInputCovenantId)?
+        .add_data(&t.beacon_id)?
+        .add_op(OpEqualVerify)?;
+    b.add_op(OpDup)?
+        .add_op(OpTxInputScriptSigLen)?
+        .add_i64(bl)?
+        .add_op(OpSub)?;
+    b.add_i64(1)?
+        .add_op(OpPick)?
+        .add_i64(1)?
+        .add_op(OpPick)?
+        .add_i64(1)?
+        .add_op(OpAdd)?;
+    b.add_i64(2)?
+        .add_op(OpPick)?
+        .add_i64(9)?
+        .add_op(OpAdd)?
+        .add_op(OpTxInputScriptSigSubstr)?
+        .add_op(OpBin2Num)?;
+    b.add_i64(n + 4)?.add_op(OpPick)?.add_op(OpNumEqualVerify)?;
+    b.add_i64(1)?
+        .add_op(OpPick)?
+        .add_i64(1)?
+        .add_op(OpPick)?
+        .add_i64(10)?
+        .add_op(OpAdd)?;
+    b.add_i64(2)?
+        .add_op(OpPick)?
+        .add_i64(18)?
+        .add_op(OpAdd)?
+        .add_op(OpTxInputScriptSigSubstr)?
+        .add_op(OpBin2Num)?;
+    b.add_i64(n + 3)?.add_op(OpPick)?.add_op(OpNumEqualVerify)?;
+    b.add_op(Op2Drop)?;
+    b.add_i64(n)?
+        .add_op(OpPick)?
+        .add_i64(t.opened_at)?
+        .add_op(OpGreaterThanOrEqual)?
+        .add_op(OpVerify)?;
+    //   owed_all = (P/1000) * (O * kwh / 1000) / 1000, with O read from our own header.
+    b.add_i64(n + 1)?
+        .add_op(OpPick)?
+        .add_i64(1000)?
+        .add_op(OpDiv)?;
+    b.add_op(OpTxInputIndex)?
+        .add_op(OpDup)?
+        .add_op(OpTxInputScriptSigLen)?
+        .add_i64(redeem_len)?
+        .add_op(OpSub)?;
+    b.add_i64(34)?
+        .add_op(OpAdd)?
+        .add_op(OpDup)?
+        .add_i64(8)?
+        .add_op(OpAdd)?;
+    b.add_op(OpTxInputScriptSigSubstr)?.add_op(OpBin2Num)?;
+    b.add_i64(t.kwh_micro_usd)?
+        .add_op(OpMul)?
+        .add_i64(1000)?
+        .add_op(OpDiv)?
+        .add_op(OpMul)?
+        .add_i64(1000)?
+        .add_op(OpDiv)?;
+    //   vault x 100 <= owed_all x 110
+    b.add_i64(110)?.add_op(OpMul)?;
+    b.add_op(OpTxInputIndex)?
+        .add_op(OpTxInputAmount)?
+        .add_i64(100)?
+        .add_op(OpMul)?;
+    b.add_op(OpGreaterThanOrEqual)?.add_op(OpVerify)?;
+    b.add_op(OpEndIf)?;
     crate::drop_n(&mut b, n)?;
     b.add_op(OpFromAltStack)?.add_op(OpFromAltStack)?; // T O
                                                        // Stack: P D T O.  Every T input is burned: no T outputs.
@@ -275,15 +363,18 @@ pub fn vault_spk(
     pay_to_script_hash_script(&vault_redeem(token_id, outstanding, t, token_redeem_len))
 }
 
-/// Signature script for a redemption: P, D, both oracle signatures, then the redeem script.
+/// Signature script for a redemption: P, D, oracle signature slots (empty for early close), the
+/// path, then the redeem script.
 pub fn redeem_signature_script(
     redeem: Vec<u8>,
     price: i64,
     daa: i64,
     sigs: &[Option<[u8; 64]>],
+    path: i64,
 ) -> Vec<u8> {
     let mut b = ScriptBuilder::new();
     b.add_i64(price).unwrap().add_i64(daa).unwrap();
     crate::push_oracle_sigs(&mut b, sigs);
+    b.add_i64(path).unwrap();
     pay_to_script_hash_signature_script(redeem, b.drain()).unwrap()
 }

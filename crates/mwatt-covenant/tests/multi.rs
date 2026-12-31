@@ -12,6 +12,7 @@ use kaspa_hashes::Hash;
 use kaspa_txscript::caches::Cache;
 use kaspa_txscript::covenants::CovenantsContext;
 use kaspa_txscript::{pay_to_script_hash_signature_script, EngineCtx, TxScriptEngine};
+use mwatt_covenant::beacon::{beacon_redeem, beacon_spk, use_pushes};
 use mwatt_covenant::multi::*;
 use mwatt_covenant::oracle_message;
 use mwatt_covenant::token::{burn_pushes, redeem_len, token_redeem, token_spk, KIND_KEY};
@@ -19,6 +20,7 @@ use secp256k1::{Keypair, Message, Secp256k1, SecretKey};
 
 const T_ID: [u8; 32] = [7u8; 32];
 const V_ID: [u8; 32] = [3u8; 32];
+const B_ID: [u8; 32] = [9u8; 32];
 const SOMPI: i64 = 100_000_000;
 
 fn key(b: u8) -> Keypair {
@@ -50,6 +52,8 @@ fn world() -> W {
         fee_max: 10_000,
         oracle_keys: vec![xonly(&oracles[0]), xonly(&oracles[1])],
         oracle_threshold: 2,
+        opened_at: 1_000,
+        beacon_id: B_ID,
     };
     W { oracles, terms }
 }
@@ -80,6 +84,36 @@ fn redeem(
     payout: u64,
     second: Second,
     extra_token_output: bool,
+) -> Result<(), String> {
+    redeem_x(
+        w,
+        outstanding,
+        amount,
+        tokens,
+        p,
+        d,
+        lock_time,
+        payout,
+        second,
+        extra_token_output,
+        None,
+    )
+}
+
+/// As `redeem`; with `beacon = Some((P, D, id))` it is an early close spending that beacon.
+#[allow(clippy::too_many_arguments)]
+fn redeem_x(
+    w: &W,
+    outstanding: i64,
+    amount: u64,
+    tokens: &[(&Keypair, i64)],
+    p: i64,
+    d: i64,
+    lock_time: u64,
+    payout: u64,
+    second: Second,
+    extra_token_output: bool,
+    beacon: Option<(i64, i64, [u8; 32])>,
 ) -> Result<(), String> {
     let tlen = redeem_len();
     let v_redeem = vault_redeem(&T_ID, outstanding, &w.terms, tlen);
@@ -113,6 +147,22 @@ fn redeem(
         t.covenant = Some(CovenantBinding::new(1, Hash::from_bytes(T_ID)));
         outputs.push(t);
     }
+    if let Some((bp, bd, bid)) = beacon {
+        let k = &w.terms.oracle_keys;
+        utxos.push(UtxoEntry::new(
+            1_000,
+            beacon_spk(k, 2, bp, bd),
+            0,
+            false,
+            Some(Hash::from_bytes(bid)),
+        ));
+        let mut o = TransactionOutput::new(1_000, beacon_spk(k, 2, bp, bd));
+        o.covenant = Some(CovenantBinding::new(
+            utxos.len() as u16 - 1,
+            Hash::from_bytes(bid),
+        ));
+        outputs.push(o);
+    }
     let n = utxos.len();
     let mut inputs: Vec<TransactionInput> = (0..n)
         .map(|i| {
@@ -124,6 +174,13 @@ fn redeem(
             )
         })
         .collect();
+    if let Some((bp, bd, _)) = beacon {
+        inputs[n - 1].signature_script = pay_to_script_hash_signature_script(
+            beacon_redeem(&w.terms.oracle_keys, 2, bp, bd),
+            use_pushes(outputs.len() as i64 - 1),
+        )
+        .unwrap();
+    }
     let tx0 = Transaction::new(
         1,
         inputs.clone(),
@@ -140,7 +197,23 @@ fn redeem(
     let m = Message::from_digest(oracle_message(p, d));
     let sa = secp.sign_schnorr_no_aux_rand(&m, &w.oracles[0]).serialize();
     let sb = secp.sign_schnorr_no_aux_rand(&m, &w.oracles[1]).serialize();
-    inputs[0].signature_script = redeem_signature_script(v_redeem, p, d, &[Some(sa), Some(sb)]);
+    inputs[0].signature_script = if beacon.is_some() {
+        redeem_signature_script(
+            v_redeem,
+            p,
+            d,
+            &[None, None],
+            mwatt_covenant::PATH_EARLY_CLOSE,
+        )
+    } else {
+        redeem_signature_script(
+            v_redeem,
+            p,
+            d,
+            &[Some(sa), Some(sb)],
+            mwatt_covenant::PATH_EXPIRY,
+        )
+    };
     // Tokens: each owner signs the burn.
     for (i, (k, u)) in tokens.iter().enumerate() {
         let h = calc_schnorr_signature_hash(&mtx.as_verifiable(), i + 1, SIG_HASH_ALL, &reused);
@@ -450,4 +523,140 @@ fn below_100_percent_holders_share_pro_rata() {
         ),
         Ok(())
     );
+}
+
+#[test]
+fn early_close_when_the_beacon_shows_110_percent_or_less() {
+    let w = world();
+    let alice = key(1);
+    let v0 = vault_amount(&w);
+    // KAS fell from $0.0228 to $0.0164: the vault is backed about 108%.
+    let p = price(0.0164);
+    let d = 30_000;
+    let pay = owed_for(30_000, w.terms.kwh_micro_usd, p) as u64;
+    let left = v0 - pay - w.terms.fee_max as u64;
+    let r = redeem_x(
+        &w,
+        100_000,
+        v0,
+        &[(&alice, 30_000)],
+        p,
+        d,
+        d as u64,
+        pay,
+        Second::Vault(70_000, left),
+        false,
+        Some((p, d, B_ID)),
+    );
+    assert_eq!(r, Ok(()));
+}
+
+#[test]
+fn no_early_close_while_backing_is_healthy() {
+    let w = world();
+    let alice = key(1);
+    let v0 = vault_amount(&w);
+    // KAS fell only to $0.0200: backed about 132%, so holders wait for the term end.
+    let p = price(0.0200);
+    let d = 30_000;
+    let pay = owed_for(30_000, w.terms.kwh_micro_usd, p) as u64;
+    let left = v0 - pay - w.terms.fee_max as u64;
+    let r = redeem_x(
+        &w,
+        100_000,
+        v0,
+        &[(&alice, 30_000)],
+        p,
+        d,
+        d as u64,
+        pay,
+        Second::Vault(70_000, left),
+        false,
+        Some((p, d, B_ID)),
+    );
+    assert!(r.is_err());
+}
+
+#[test]
+fn early_close_cannot_use_an_old_dip_or_a_fake_beacon() {
+    let w = world();
+    let alice = key(1);
+    let v0 = vault_amount(&w);
+    let p = price(0.0164);
+    let d = 30_000;
+    let pay = owed_for(30_000, w.terms.kwh_micro_usd, p) as u64;
+    let left = v0 - pay - w.terms.fee_max as u64;
+    // The beacon has moved on to the recovery price.
+    let recovered = Some((price(0.0228), 66_000, B_ID));
+    assert!(redeem_x(
+        &w,
+        100_000,
+        v0,
+        &[(&alice, 30_000)],
+        p,
+        d,
+        d as u64,
+        pay,
+        Second::Vault(70_000, left),
+        false,
+        recovered
+    )
+    .is_err());
+    // A look-alike beacon with another covenant id.
+    let fake = Some((p, d, [8u8; 32]));
+    assert!(redeem_x(
+        &w,
+        100_000,
+        v0,
+        &[(&alice, 30_000)],
+        p,
+        d,
+        d as u64,
+        pay,
+        Second::Vault(70_000, left),
+        false,
+        fake
+    )
+    .is_err());
+}
+
+#[test]
+fn early_close_still_pays_holders_fairly() {
+    let w = world();
+    let alice = key(1);
+    let v0 = vault_amount(&w);
+    let p = price(0.0164);
+    let d = 30_000;
+    let pay = owed_for(30_000, w.terms.kwh_micro_usd, p) as u64;
+    let left = v0 - pay - w.terms.fee_max as u64;
+    // Taking KAS out of the vault for the remaining holders, or not reducing the units
+    // outstanding, is refused.
+    assert!(redeem_x(
+        &w,
+        100_000,
+        v0,
+        &[(&alice, 30_000)],
+        p,
+        d,
+        d as u64,
+        pay,
+        Second::Vault(70_000, left - 1),
+        false,
+        Some((p, d, B_ID))
+    )
+    .is_err());
+    assert!(redeem_x(
+        &w,
+        100_000,
+        v0,
+        &[(&alice, 30_000)],
+        p,
+        d,
+        d as u64,
+        pay,
+        Second::Vault(100_000, left),
+        false,
+        Some((p, d, B_ID))
+    )
+    .is_err());
 }

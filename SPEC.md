@@ -177,6 +177,12 @@ otherwise output 1 pays the miner the remainder. Units are thousandths of an M-w
 Not yet: early close for multi-holder vaults, on-chain-enforced minting (wallets check at mint
 that `T` and `outstanding` match the tokens created), and a miner sweep for units never redeemed.
 
+**Early close (path 0).** Before term end, holders may redeem the same way at the current beacon
+price (the beacon is the transaction's last input, spent and recreated) when that price shows the
+whole vault backed at or below 110%: `vault x 100 <= owed(O) x 110`, and `D >= OPENED_AT`. Each
+early redeemer gets `min(owed(B), vault x B / O)`, so no one is paid ahead of the others; the
+miner's remainder still leaves with the last redemption.
+
 ## 11d. Pool covenant v1 (`mwatt-covenant::pool`)
 
 Pool UTXO (P2SH, covenant id `P`, KAS reserve = its amount) plus one M-watt UTXO owned by `P`
