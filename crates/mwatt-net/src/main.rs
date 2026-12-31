@@ -52,6 +52,7 @@ const KEY_FILE: &str = "mwatt-testnet.key";
 const ORACLE_FILE: &str = "mwatt-testnet-oracles.key";
 const BEACON_FILE: &str = "mwatt-testnet-beacon.txt";
 const STATE_FILE: &str = "mwatt-testnet-state.txt";
+const NODE_FILE: &str = "mwatt-testnet-node.txt";
 const SOMPI: u64 = 100_000_000;
 /// Minimum relay fee rate nodes require (sompi per gram of mass).
 const MIN_FEE_PER_GRAM: u64 = 100;
@@ -349,9 +350,28 @@ fn address_of(k: &Keypair) -> Address {
 async fn connect(o: &Opts) -> KaspaRpcClient {
     let net = NetworkId::with_suffix(NetworkType::Testnet, o.net);
     if o.rpc == "public" {
-        // A community public node over a secure (wss) connection, picked by the Kaspa resolver.
+        // First the public node that worked last time (remembered in a file), if any.
+        if let Ok(saved) = fs::read_to_string(NODE_FILE) {
+            let url = saved.trim().to_string();
+            if let Ok(c) =
+                KaspaRpcClient::new(WrpcEncoding::Borsh, Some(&url), None, Some(net), None)
+            {
+                let opts = ConnectOptions {
+                    block_async_connect: true,
+                    strategy: ConnectStrategy::Fallback,
+                    url: Some(url.clone()),
+                    connect_timeout: Some(std::time::Duration::from_secs(15)),
+                    retry_interval: None,
+                };
+                if c.connect(Some(opts)).await.is_ok() {
+                    eprintln!("(using public node {url})");
+                    return c;
+                }
+            }
+        }
+        // Otherwise a community public node over a secure (wss) connection, picked by the resolver.
         let mut last_err = String::new();
-        for attempt in 1..=6 {
+        for attempt in 1..=10 {
             let resolver = kaspa_wrpc_client::Resolver::new(None, true);
             let c = match KaspaRpcClient::new(
                 WrpcEncoding::Borsh,
@@ -374,6 +394,7 @@ async fn connect(o: &Opts) -> KaspaRpcClient {
                 Ok(_) => {
                     if let Some(u) = c.url() {
                         eprintln!("(using public node {u})");
+                        let _ = fs::write(NODE_FILE, &u);
                     }
                     return c;
                 }
