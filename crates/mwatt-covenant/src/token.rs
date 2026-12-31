@@ -43,17 +43,18 @@ const MINER_KEY_AT: i64 = 44;
 const RATE_AT: i64 = 77;
 
 /// Terms shared by every token of one vault: the backing miner's x-only key (paid the usage fee)
-/// and the fee in sompi per 1,000 units moved (0.01% of the units' KAS value at mint).
+/// and the flat usage fee in sompi per transfer, fixed at mint from the network's electricity
+/// per on-chain transaction (see `mwatt_core::fee::transfer_fee_kwh`).
 #[derive(Clone, Copy, Debug)]
 pub struct TokenTerms {
     pub miner_key: [u8; 32],
-    pub fee_per_1000_units: i64,
+    pub fee_per_transfer: i64,
 }
 impl TokenTerms {
     /// No usage fee (used in tests of other rules).
     pub const NONE: TokenTerms = TokenTerms {
         miner_key: [0u8; 32],
-        fee_per_1000_units: 0,
+        fee_per_transfer: 0,
     };
 }
 /// Offset of the units bytes inside the redeem script.
@@ -198,7 +199,8 @@ fn body_with_len(body_len: i64) -> Result<Vec<u8>, ScriptBuilderError> {
     b.add_i64(5)?.add_op(OpPick)?; // uA
     b.add_op(OpEndIf)?;
     // ---- Usage fee to the backing miner: base = max(key-owned units in, key-owned units out);
-    //      fee = base x rate / 1000, paid by the LAST output to the miner's key. ----
+    //      fee = flat rate per transfer if base > 0, paid into the miner's fee box (last input -> last output,
+    //      gaining at least the fee; see `crate::feebox`). ----
     //   depths: sumOut0 total1 B2 ID3 n4 kA5 uA6 oA7 kB8 uB9 oB10 sig11
     b.add_i64(5)?
         .add_op(OpPick)?
@@ -225,10 +227,15 @@ fn body_with_len(body_len: i64) -> Result<Vec<u8>, ScriptBuilderError> {
         .add_op(OpAdd)?
         .add_op(OpTxInputScriptSigSubstr)?
         .add_op(OpBin2Num)?;
-    b.add_op(OpMul)?.add_i64(1000)?.add_op(OpDiv)?;
+    //   flat fee: the whole rate whenever key-owned units move (base > 0), else nothing
+    b.add_op(OpSwap)?
+        .add_i64(0)?
+        .add_op(OpGreaterThan)?
+        .add_op(OpMul)?;
     b.add_op(OpDup)?.add_i64(0)?.add_op(OpGreaterThan)?;
     b.add_op(OpIf)?;
-    b.add_data(&[0x00, 0x00, 0x20])?;
+    // Fee box spk = 00 00 | aa 20 blake2b(0x20 miner_key BOX_BODY) 87
+    b.add_data(&[0x20])?;
     b.add_op(OpTxInputIndex)?
         .add_op(OpDup)?
         .add_op(OpTxInputScriptSigLen)?
@@ -239,16 +246,34 @@ fn body_with_len(body_len: i64) -> Result<Vec<u8>, ScriptBuilderError> {
         .add_op(OpAdd)?
         .add_op(OpTxInputScriptSigSubstr)?
         .add_op(OpCat)?;
-    b.add_data(&[0xac])?.add_op(OpCat)?;
+    b.add_data(&crate::feebox::feebox_body())?
+        .add_op(OpCat)?
+        .add_op(OpBlake2b)?;
+    b.add_data(&[0x00, 0x00, OpBlake2b, 0x20])?
+        .add_op(OpSwap)?
+        .add_op(OpCat)?;
+    b.add_data(&[OpEqual])?.add_op(OpCat)?;
+    // ...is both the last input and the last output; the fee is what the box gained.
+    b.add_op(OpDup)?;
     b.add_op(OpTxOutputCount)?
         .add_i64(1)?
         .add_op(OpSub)?
         .add_op(OpTxOutputSpk)?
         .add_op(OpEqualVerify)?;
+    b.add_op(OpTxInputCount)?
+        .add_i64(1)?
+        .add_op(OpSub)?
+        .add_op(OpTxInputSpk)?
+        .add_op(OpEqualVerify)?;
     b.add_op(OpTxOutputCount)?
         .add_i64(1)?
         .add_op(OpSub)?
         .add_op(OpTxOutputAmount)?;
+    b.add_op(OpTxInputCount)?
+        .add_i64(1)?
+        .add_op(OpSub)?
+        .add_op(OpTxInputAmount)?;
+    b.add_op(OpSub)?;
     b.add_op(OpLessThanOrEqual)?.add_op(OpVerify)?;
     b.add_op(OpElse)?;
     b.add_op(OpDrop)?;
@@ -362,7 +387,7 @@ pub fn token_redeem_with(owner: &[u8; 32], units: i64, kind: i64, terms: &TokenT
     r.push(0x20);
     r.extend_from_slice(&terms.miner_key);
     r.push(0x08);
-    r.extend_from_slice(&serialize_i64(terms.fee_per_1000_units, Some(8)).unwrap());
+    r.extend_from_slice(&serialize_i64(terms.fee_per_transfer, Some(8)).unwrap());
     r.extend(body());
     r
 }
@@ -385,17 +410,19 @@ pub fn token_spk(owner: &[u8; 32], units: i64, kind: i64) -> ScriptPublicKey {
     token_spk_with(owner, units, kind, &TokenTerms::NONE)
 }
 
-/// Usage fee (sompi) for moving `units` under `terms`, as the script computes it.
+/// Usage fee (sompi) for a transfer moving `units` key-owned units, as the script computes it:
+/// a flat fee per transfer (none when only covenant-owned units move, e.g. pool trades).
 pub fn usage_fee(units: i64, terms: &TokenTerms) -> i64 {
-    units * terms.fee_per_1000_units / 1000
+    if units > 0 {
+        terms.fee_per_transfer
+    } else {
+        0
+    }
 }
 
-/// The miner's fee address (pay-to-pubkey of the miner key).
+/// The miner's fee box address (usage fees collect there; see `crate::feebox`).
 pub fn miner_fee_spk(terms: &TokenTerms) -> ScriptPublicKey {
-    let mut s = vec![0x20];
-    s.extend_from_slice(&terms.miner_key);
-    s.push(0xac);
-    ScriptPublicKey::from_vec(0, s)
+    crate::feebox::feebox_spk(&terms.miner_key)
 }
 
 /// One token output: (owner, units, kind).

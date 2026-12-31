@@ -1,4 +1,4 @@
-//! The 0.01% usage fee to the backing miner on every M-watt transfer.
+//! The flat usage fee to the backing miner on every M-watt transfer, paid into its fee box.
 
 use kaspa_consensus_core::hashing::sighash::{
     calc_schnorr_signature_hash, SigHashReusedValuesUnsync,
@@ -24,13 +24,16 @@ fn xonly(k: &Keypair) -> [u8; 32] {
     k.x_only_public_key().0.serialize()
 }
 
-/// 0.01% of about 2 KAS per M-watt = 20,000 sompi per M-watt (1,000 units).
+/// About 1.2 kWh per on-chain transaction at $0.045/kWh and KAS $0.025: ~2.2 KAS per transfer.
 fn terms() -> TokenTerms {
     TokenTerms {
         miner_key: xonly(&key(9)),
-        fee_per_1000_units: 20_000,
+        fee_per_transfer: 216_000_000,
     }
 }
+
+/// KAS already in the miner's fee box.
+const BOX: u64 = 300_000_000;
 
 /// Alice (holding `held`) sends `send` to Bob and keeps the change. `fee` = (spk, amount) appended
 /// as the last output, if any. `out_terms` lets an output carry different terms.
@@ -65,8 +68,16 @@ fn send(
             o.covenant = Some(CovenantBinding::new(0, Hash::from_bytes(T_ID)));
         }
     }
-    if let Some((s, a)) = fee {
-        outputs.push(TransactionOutput::new(a, s));
+    // The fee box is the last input; it comes back as the last output holding BOX + fee.
+    let box_utxo = UtxoEntry::new(
+        BOX,
+        mwatt_covenant::feebox::feebox_spk(&t.miner_key),
+        0,
+        false,
+        None,
+    );
+    if let Some((s, a)) = fee.clone() {
+        outputs.push(TransactionOutput::new(BOX + a, s));
     }
     let input = TransactionInput::new(
         TransactionOutpoint::new(Default::default(), 0),
@@ -74,16 +85,40 @@ fn send(
         0,
         1,
     );
+    let mut box_in = TransactionInput::new(
+        TransactionOutpoint::new(Default::default(), 1),
+        vec![],
+        0,
+        1,
+    );
+    box_in.signature_script = pay_to_script_hash_signature_script(
+        mwatt_covenant::feebox::feebox_redeem(&t.miner_key),
+        mwatt_covenant::feebox::deposit_pushes(),
+    )
+    .unwrap();
+    let with_box = fee.is_some();
+    let ins = |first: TransactionInput| {
+        if with_box {
+            vec![first, box_in.clone()]
+        } else {
+            vec![first]
+        }
+    };
+    let entries = if with_box {
+        vec![utxo.clone(), box_utxo.clone()]
+    } else {
+        vec![utxo.clone()]
+    };
     let tx0 = Transaction::new(
         1,
-        vec![input.clone()],
+        ins(input.clone()),
         outputs.clone(),
         0,
         Default::default(),
         0,
         vec![],
     );
-    let mtx = MutableTransaction::with_entries(tx0, vec![utxo.clone()]);
+    let mtx = MutableTransaction::with_entries(tx0, entries.clone());
     let reused = SigHashReusedValuesUnsync::new();
     let h = calc_schnorr_signature_hash(&mtx.as_verifiable(), 0, SIG_HASH_ALL, &reused);
     let mut sig = Secp256k1::new()
@@ -108,14 +143,14 @@ fn send(
     .unwrap();
     let tx = Transaction::new(
         1,
-        vec![input.clone()],
+        ins(input.clone()),
         outputs,
         0,
         Default::default(),
         0,
         vec![],
     );
-    let ptx = PopulatedTransaction::new(&tx, vec![utxo.clone()]);
+    let ptx = PopulatedTransaction::new(&tx, entries.clone());
     let cov = CovenantsContext::from_tx(&ptx).map_err(|e| e.to_string())?;
     let cache = Cache::new(10);
     let reused = SigHashReusedValuesUnsync::new();
@@ -136,15 +171,35 @@ fn send(
         mwatt_covenant::exec::record(0, vm.used_script_units().0);
         r
     }
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    if with_box {
+        let cache = Cache::new(10);
+        let reused = SigHashReusedValuesUnsync::new();
+        let ctx = EngineCtx::new(&cache)
+            .with_reused(&reused)
+            .with_covenants_ctx(&cov);
+        let bi = &tx.inputs[1];
+        TxScriptEngine::from_transaction_input_with_script_units_limit(
+            &ptx,
+            bi,
+            1,
+            &box_utxo,
+            ctx,
+            Default::default(),
+            mwatt_covenant::exec::limit(bi),
+        )
+        .execute()
+        .map_err(|e| format!("fee box: {e}"))?;
+    }
+    Ok(())
 }
 
 #[test]
 fn transfer_pays_the_miner_its_usage_fee() {
     let t = terms();
-    // Alice holds 100 M-watt and sends 30: the fee base is the 100 M-watt she moved.
+    // Alice holds 100 M-watt and sends 30: one transfer, one flat fee into the fee box.
     let fee = usage_fee(100_000, &t) as u64;
-    assert_eq!(fee, 2_000_000); // 0.02 KAS
+    assert_eq!(fee, 216_000_000); // flat, whatever the amount
     assert_eq!(
         send(100_000, 30_000, Some((miner_fee_spk(&t), fee)), None, false),
         Ok(())
@@ -194,7 +249,7 @@ fn outputs_cannot_drop_or_change_the_fee_terms() {
     let fee = usage_fee(100_000, &t) as u64;
     // New tokens with a zero fee rate (an attempt to escape future fees).
     let no_fee = TokenTerms {
-        fee_per_1000_units: 0,
+        fee_per_transfer: 0,
         ..t
     };
     assert!(send(

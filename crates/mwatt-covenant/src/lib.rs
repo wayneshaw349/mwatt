@@ -29,6 +29,7 @@
 
 pub mod beacon;
 pub mod exec;
+pub mod feebox;
 pub mod mint;
 pub mod multi;
 pub mod pool;

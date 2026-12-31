@@ -23,7 +23,7 @@ fn terms() -> MultiVaultTerms {
 fn tt() -> TokenTerms {
     TokenTerms {
         miner_key: [4u8; 32],
-        fee_per_1000_units: 30,
+        fee_per_transfer: 30,
     }
 }
 fn allocs() -> Vec<Allocation> {

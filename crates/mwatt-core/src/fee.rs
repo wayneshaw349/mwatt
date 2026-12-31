@@ -84,6 +84,26 @@ pub fn fee_ppm(trend: f64, used: MicroUnits, offered: MicroUnits) -> Ppm {
     (f.round() as Ppm).max(FEE_FLOOR_PPM)
 }
 
+/// Usage fee per transfer, in kWh: the network's electricity per on-chain transaction.
+///
+/// ```text
+/// fee_kwh = hashrate (H/s, 30-day avg) x fleet J/TH x 1 hour / on-chain transactions per hour (30-day avg)
+/// ```
+///
+/// Lower hashrate -> lower fee; more transactions -> lower fee. Oracles report hashrate and the
+/// on-chain transaction count (any node can count them); the result is fixed at mint for the term.
+pub fn transfer_fee_kwh(hashrate_hs: f64, fleet_j_per_th: f64, tx_per_hour: f64) -> f64 {
+    assert!(tx_per_hour > 0.0);
+    let watts = hashrate_hs / 1e12 * fleet_j_per_th; // J/s
+    let kwh_per_hour = watts / 1000.0;
+    kwh_per_hour / tx_per_hour
+}
+
+/// That fee in sompi, at the term's kWh price and the KAS price (both in USD).
+pub fn transfer_fee_sompi(fee_kwh: f64, kwh_usd: f64, kas_usd: f64) -> i64 {
+    (fee_kwh * kwh_usd / kas_usd * 1e8).round() as i64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,5 +158,18 @@ mod tests {
             c.push(p as NanoUsd);
         }
         assert_eq!(stats(&c).term_hours, 18);
+    }
+
+    #[test]
+    fn transfer_fee_follows_hashrate_and_traffic() {
+        // Dec 2026: ~224 PH/s, mixed fleet ~110 J/TH, ~20,000 transactions an hour.
+        let kwh = transfer_fee_kwh(224e15, 110.0, 20_000.0);
+        assert!((kwh - 1.232).abs() < 0.001, "{kwh}");
+        // Half the hashrate halves the fee; ten times the traffic cuts it tenfold.
+        assert!((transfer_fee_kwh(112e15, 110.0, 20_000.0) - kwh / 2.0).abs() < 1e-9);
+        assert!((transfer_fee_kwh(224e15, 110.0, 200_000.0) - kwh / 10.0).abs() < 1e-9);
+        // At $0.045/kWh and KAS $0.025: about 2.2 KAS per transfer.
+        let s = transfer_fee_sompi(kwh, 0.045, 0.025);
+        assert!(s > 220_000_000 && s < 223_000_000, "{s}");
     }
 }

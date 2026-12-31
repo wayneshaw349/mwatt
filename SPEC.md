@@ -53,7 +53,12 @@ util      = used / (used + offered)
 fee_term  = max(0.005%, 0.05% + 1.0 x trend + 0.05% x min(util, 0.8) + 2.0% x max(0, util - 0.8))
 ```
 
-Usage fee: every on-chain send pays 0.01% of the sent units' value, in KAS, to the backing miner.
+Usage fee: every on-chain send pays a flat fee equal to the network's electricity per on-chain
+transaction, fixed in kWh at mint:
+`fee_kwh = hashrate (30-day avg) x fleet J/TH x 1 hour / on-chain transactions per hour (30-day avg)`,
+converted to KAS at the term's kWh and KAS prices. Lower hashrate lowers it; more traffic lowers
+it. Oracles report hashrate and the transaction count (3 of 5 must agree). About 1.2 kWh
+(~2.2 KAS) at December 2026 figures (224 PH/s, ~110 J/TH, ~20,000 transactions an hour).
 
 ## 5. Early close
 
@@ -151,9 +156,15 @@ Each token UTXO: P2SH of `<owner, 32 bytes> <units, 8 bytes> <kind: OP_1 | OP_2>
 bytes> <fee rate, 8 bytes> BODY`, carrying the M-watt covenant id (KIP-20). The miner key and fee
 rate are the vault's terms, copied unchanged into every output.
 
-- **Usage fee:** every transfer (not burns) pays `max(key-owned units in, key-owned units out) x
-  rate / 1000` sompi to the backing miner (pay-to-pubkey of the miner key) as the transaction's
-  last output. Pool-owned reserves are not charged; the trader's side of a swap is.
+- **Usage fee:** every transfer that moves key-owned units (not burns) pays the flat `rate` (sompi,
+  from the vault's terms) into the backing miner's **fee box**: the box is the transaction's last
+  input and comes back as its last output holding at least `old + rate`. Pool-owned reserves are
+  not charged; the trader's side of a swap is. (A separate fee output would be far too small for
+  Kaspa's storage-mass rule, KIP-9.)
+- **Fee box** (`mwatt-covenant::feebox`, redeem `<miner key> BODY`): deposit (anyone) requires it
+  to be the last input and recreated as the last output with at least as much KAS; withdraw needs
+  the miner's signature and leaves a box with at least 1 KAS, so holders can always pay. A miner
+  may keep several boxes to avoid queueing on one UTXO.
 
 - Kind 1 (key-owned): spending needs the owner's Schnorr signature.
 - Kind 2 (covenant-owned): owner is a covenant id; spending needs an input of that covenant in the
