@@ -58,6 +58,7 @@ impl TokenTerms {
     };
 }
 /// Offset of the units bytes inside the redeem script.
+#[allow(dead_code)]
 const UNITS_AT: i64 = 34;
 /// Most M-watt inputs one transaction may merge.
 pub const MAX_INPUTS: i64 = 3;

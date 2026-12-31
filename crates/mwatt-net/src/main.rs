@@ -15,6 +15,9 @@
 //!   mwatt-net beacon-create <kas_usd>   put the price beacon on chain
 //!   mwatt-net beacon-update <kas_usd>   post a newer price (3 of 5 oracles sign)
 //!   mwatt-net beacon-show               what this folder's beacon holds
+//!   mwatt-net feebox-create             open your miner fee box (usage fees collect there)
+//!   mwatt-net mint <mwatt> <kwh> <kas>  mint a vault + your M-watt (supply proof checked first)
+//!   mwatt-net transfer <address> <mwatt> send M-watt; usage fee goes into your fee box
 //!
 //! Options: --rpc ws://127.0.0.1:17210 (your node's wRPC Borsh port), --net 10 | 12 (testnet).
 
@@ -44,6 +47,7 @@ use secp256k1::{Keypair, Message, Secp256k1, SecretKey};
 const KEY_FILE: &str = "mwatt-testnet.key";
 const ORACLE_FILE: &str = "mwatt-testnet-oracles.key";
 const BEACON_FILE: &str = "mwatt-testnet-beacon.txt";
+const STATE_FILE: &str = "mwatt-testnet-state.txt";
 const SOMPI: u64 = 100_000_000;
 
 struct Opts {
@@ -140,6 +144,48 @@ fn save_beacon(id: kaspa_hashes::Hash, op: TransactionOutpoint, p: i64, d: i64) 
         ),
     )
     .unwrap_or_else(|e| die(&format!("cannot save beacon state: {e}")));
+}
+
+/// Small key=value state file for the fee box and the minted token.
+fn state_get(k: &str) -> Option<String> {
+    fs::read_to_string(STATE_FILE)
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{k}=")).map(|v| v.to_string()))
+}
+fn state_set(pairs: &[(&str, String)]) {
+    let mut lines: Vec<String> = fs::read_to_string(STATE_FILE)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.to_string())
+        .collect();
+    for (k, v) in pairs {
+        lines.retain(|l| !l.starts_with(&format!("{k}=")));
+        lines.push(format!("{k}={v}"));
+    }
+    fs::write(STATE_FILE, lines.join("\n") + "\n")
+        .unwrap_or_else(|e| die(&format!("cannot save state: {e}")));
+}
+fn hash_of(h: &str) -> kaspa_hashes::Hash {
+    kaspa_hashes::Hash::from_bytes(
+        hex::decode(h)
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .unwrap_or_else(|| die("state file is damaged")),
+    )
+}
+fn need(k: &str) -> String {
+    state_get(k).unwrap_or_else(|| {
+        die(&format!(
+            "missing {k} - run the earlier steps first (feebox-create, mint)"
+        ))
+    })
+}
+fn f64_arg(o: &Opts, i: usize, what: &str) -> f64 {
+    o.args
+        .get(i)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| die(what))
 }
 
 fn price_arg(o: &Opts, i: usize) -> i64 {
@@ -487,6 +533,162 @@ async fn main() {
                 1e8 / p as f64
             );
         }
+        Some("feebox-create") => {
+            let k = load_key();
+            let c = connect(&o).await;
+            let u = utxos_of(&c, &address_of(&k)).await;
+            let (tx, _) = cov::build_feebox_create(&k, &u).unwrap_or_else(|e| die(&e));
+            let id = c
+                .submit_transaction(RpcTransaction::from(&tx), false)
+                .await
+                .unwrap_or_else(|e| die(&format!("node refused: {e}")));
+            state_set(&[
+                ("feebox_tx", hex::encode(id.as_bytes())),
+                ("feebox_index", "0".into()),
+                ("feebox_kas", cov::FEEBOX_START.to_string()),
+            ]);
+            println!(
+                "fee box created with {} KAS - tx {id}",
+                cov::FEEBOX_START as f64 / 1e8
+            );
+        }
+        Some("mint") => {
+            let mwatt = f64_arg(
+                &o,
+                1,
+                "mint <mwatt> <kwh_usd> <kas_usd>   e.g. mint 100 0.045 0.025",
+            );
+            let kwh = f64_arg(&o, 2, "mint <mwatt> <kwh_usd> <kas_usd>");
+            let kas_usd = f64_arg(&o, 3, "mint <mwatt> <kwh_usd> <kas_usd>");
+            let (beacon_id, _, _, _) = load_beacon();
+            let k = load_key();
+            let keys: Vec<[u8; 32]> = load_oracles().iter().map(cov::xonly).collect();
+            let c = connect(&o).await;
+            let d = c
+                .get_server_info()
+                .await
+                .unwrap_or_else(|e| die(&format!("{e}")))
+                .virtual_daa_score as i64;
+            // Full usage fee from the December 2026 network (224 PH/s, ~110 J/TH, ~20,000 tx/hour).
+            let full_kwh = mwatt_core::fee::transfer_fee_kwh(224e15, 110.0, 20_000.0);
+            let plan = cov::plan_vault(
+                &k,
+                &keys,
+                beacon_id.as_bytes(),
+                d,
+                kwh,
+                kas_usd,
+                mwatt,
+                full_kwh,
+            );
+            let u = utxos_of(&c, &address_of(&k)).await;
+            let (tx, _, tid) = cov::build_vault_mint(&k, &u, &plan).unwrap_or_else(|e| die(&e));
+            let id = c
+                .submit_transaction(RpcTransaction::from(&tx), false)
+                .await
+                .unwrap_or_else(|e| die(&format!("node refused: {e}")));
+            state_set(&[
+                ("mint_tx", hex::encode(id.as_bytes())),
+                ("token_id", hex::encode(tid)),
+                ("token_tx", hex::encode(id.as_bytes())),
+                ("token_index", "1".into()),
+                ("token_units", plan.units.to_string()),
+                ("token_kas", mwatt_covenant::mint::TOKEN_DUST.to_string()),
+                (
+                    "fee_per_transfer",
+                    plan.token_terms.fee_per_transfer.to_string(),
+                ),
+                ("opened_at", d.to_string()),
+                ("kwh_micro_usd", plan.terms.kwh_micro_usd.to_string()),
+            ]);
+            println!(
+                "minted {mwatt} M-watt (supply proof checked) - vault {:.4} KAS, tx {id}",
+                plan.vault_kas as f64 / 1e8
+            );
+            println!(
+                "token id {}  full usage fee {:.4} KAS",
+                hex::encode(tid),
+                plan.token_terms.fee_per_transfer as f64 / 1e8
+            );
+        }
+        Some("transfer") => {
+            let to = o
+                .args
+                .get(1)
+                .unwrap_or_else(|| die("transfer <kaspatest:address> <mwatt>"));
+            let to = Address::try_from(to.as_str()).unwrap_or_else(|_| die("bad address"));
+            if to.prefix != Prefix::Testnet || to.payload.len() != 32 {
+                die("need a testnet pay-to-pubkey address");
+            }
+            let mwatt = f64_arg(&o, 2, "transfer <kaspatest:address> <mwatt>");
+            let units = (mwatt * 1000.0).round() as i64;
+            let k = load_key();
+            let terms = mwatt_covenant::token::TokenTerms {
+                miner_key: cov::xonly(&k),
+                fee_per_transfer: need("fee_per_transfer").parse().unwrap(),
+            };
+            let held: i64 = need("token_units").parse().unwrap();
+            let token = (
+                TransactionOutpoint::new(
+                    hash_of(&need("token_tx")),
+                    need("token_index").parse().unwrap(),
+                ),
+                UtxoEntry::new(
+                    need("token_kas").parse().unwrap(),
+                    mwatt_covenant::token::token_spk_with(
+                        &cov::xonly(&k),
+                        held,
+                        mwatt_covenant::token::KIND_KEY,
+                        &terms,
+                    ),
+                    0,
+                    false,
+                    Some(hash_of(&need("token_id"))),
+                ),
+            );
+            let fee_box = (
+                TransactionOutpoint::new(
+                    hash_of(&need("feebox_tx")),
+                    need("feebox_index").parse().unwrap(),
+                ),
+                UtxoEntry::new(
+                    need("feebox_kas").parse().unwrap(),
+                    mwatt_covenant::feebox::feebox_spk(&cov::xonly(&k)),
+                    0,
+                    false,
+                    None,
+                ),
+            );
+            let mut to_key = [0u8; 32];
+            to_key.copy_from_slice(&to.payload);
+            let c = connect(&o).await;
+            let u = utxos_of(&c, &address_of(&k)).await;
+            let (tx, _) =
+                cov::build_transfer(&k, &u, &token, held, &terms, to_key, units, &fee_box)
+                    .unwrap_or_else(|e| die(&e));
+            let id = c
+                .submit_transaction(RpcTransaction::from(&tx), false)
+                .await
+                .unwrap_or_else(|e| die(&format!("node refused: {e}")));
+            let last = tx.outputs.len() - 1;
+            let mut st = vec![
+                ("feebox_tx", hex::encode(id.as_bytes())),
+                ("feebox_index", last.to_string()),
+                ("feebox_kas", tx.outputs[last].value.to_string()),
+                ("token_units", (held - units).to_string()),
+            ];
+            if held > units {
+                st.push(("token_tx", hex::encode(id.as_bytes())));
+                st.push(("token_index", "1".into()));
+                st.push(("token_kas", tx.outputs[1].value.to_string()));
+            }
+            state_set(&st);
+            let paid = tx.outputs[last].value - fee_box.1.amount;
+            println!(
+                "sent {mwatt} M-watt - usage fee {:.4} KAS into the fee box - tx {id}",
+                paid as f64 / 1e8
+            );
+        }
         Some("budgets") => {
             println!("Compute budget declared per covenant input = 2 + 10 x signatures checked");
             println!(
@@ -508,6 +710,7 @@ async fn main() {
             println!("mwatt-net - M-watt testnet tool (TESTNET ONLY)\n");
             println!("  keygen | address | status | balance | send <address> <kas> | budgets");
             println!("  oracles-keygen | beacon-create <kas_usd> | beacon-update <kas_usd> | beacon-show");
+            println!("  feebox-create | mint <mwatt> <kwh_usd> <kas_usd> | transfer <kaspatest:address> <mwatt>");
             println!("  options: --rpc ws://127.0.0.1:17210   --net 10|12   --fee <sompi>");
         }
     }

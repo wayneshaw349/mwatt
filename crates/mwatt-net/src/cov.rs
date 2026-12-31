@@ -92,7 +92,7 @@ fn pick(utxos: &[Utxo], need: u64) -> Result<(Vec<Utxo>, u64), String> {
 
 /// Run `build(fee)` once to weigh it, then again with the mass-based fee.
 fn with_fee(
-    build: impl Fn(u64) -> Result<(Transaction, Vec<UtxoEntry>), String>,
+    mut build: impl FnMut(u64) -> Result<(Transaction, Vec<UtxoEntry>), String>,
 ) -> Result<(Transaction, Vec<UtxoEntry>), String> {
     let (probe, entries) = build(50_000)?;
     let fee = required_fee(&probe, &entries)?.max(10_000);
@@ -336,5 +336,384 @@ mod tests {
         )
         .unwrap();
         assert!(verify(&tx4, &e4).is_err());
+    }
+}
+
+// ======================= fee box, mint, transfer =======================
+
+use mwatt_covenant::feebox;
+use mwatt_covenant::mint::{build_mint, verify_mint, Allocation, TOKEN_DUST};
+use mwatt_covenant::multi::MultiVaultTerms;
+use mwatt_covenant::token::{
+    token_redeem_with, token_spk_with, transfer_pushes, usage_fee, TokenTerms, KIND_KEY,
+};
+
+/// KAS a new fee box starts with (it must always keep at least 1 KAS).
+pub const FEEBOX_START: u64 = 200_000_000;
+/// A term is 24 hours of DAA score at 10 blocks per second.
+pub const TERM_DAA: i64 = 864_000;
+
+/// Everything a testnet vault needs, as saved after minting.
+#[derive(Clone, Debug)]
+pub struct VaultPlan {
+    pub terms: MultiVaultTerms,
+    pub token_terms: TokenTerms,
+    pub units: i64,
+    pub vault_kas: u64,
+}
+
+/// Build the vault terms for a testnet mint by `k` (who is both miner and first holder).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_vault(
+    k: &Keypair,
+    oracle_keys: &[[u8; 32]],
+    beacon_id: [u8; 32],
+    d: i64,
+    kwh_usd: f64,
+    kas_usd: f64,
+    mwatt: f64,
+    full_fee_kwh: f64,
+) -> VaultPlan {
+    let units = (mwatt * 1000.0).round() as i64; // thousandths of an M-watt
+    let user_kas = mwatt * kwh_usd / kas_usd; // KAS value of the kWh
+    let vault_kas = (user_kas * 1.5 * 1e8).round() as u64; // holder 1.0x + miner 0.5x
+    let terms = MultiVaultTerms {
+        kwh_micro_usd: (kwh_usd * 1e6).round() as i64,
+        ends_at: d + TERM_DAA,
+        miner_spk: pay_to_address_script(&address_of(k)),
+        fee_max: 100_000,
+        oracle_keys: oracle_keys.to_vec(),
+        oracle_threshold: ORACLE_THRESHOLD,
+        opened_at: d,
+        beacon_id,
+    };
+    let fee = mwatt_core::fee::transfer_fee_sompi(full_fee_kwh, kwh_usd, kas_usd);
+    VaultPlan {
+        terms,
+        token_terms: TokenTerms {
+            miner_key: xonly(k),
+            fee_per_transfer: fee,
+        },
+        units,
+        vault_kas,
+    }
+}
+
+/// Create a fee box for `k` (the miner): a plain P2SH output at the fee box address.
+pub fn build_feebox_create(
+    k: &Keypair,
+    utxos: &[Utxo],
+) -> Result<(Transaction, Vec<UtxoEntry>), String> {
+    let me = pay_to_address_script(&address_of(k));
+    with_fee(|fee| {
+        let (picked, total) = pick(utxos, FEEBOX_START + fee)?;
+        let inputs: Vec<TransactionInput> = picked
+            .iter()
+            .map(|(op, _)| {
+                TransactionInput::new_with_compute_budget(
+                    *op,
+                    vec![],
+                    0,
+                    exec::budget(&p2pk_placeholder()),
+                )
+            })
+            .collect();
+        let mut outputs = vec![TransactionOutput::new(
+            FEEBOX_START,
+            feebox::feebox_spk(&xonly(k)),
+        )];
+        if total > FEEBOX_START + fee {
+            outputs.push(TransactionOutput::new(
+                total - FEEBOX_START - fee,
+                me.clone(),
+            ));
+        }
+        let tx = Transaction::new(
+            TX_VERSION_TOCCATA,
+            inputs,
+            outputs,
+            0,
+            SUBNETWORK_ID_NATIVE,
+            0,
+            vec![],
+        );
+        let entries: Vec<UtxoEntry> = picked.iter().map(|u| u.1.clone()).collect();
+        let mut mtx = MutableTransaction::with_entries(tx, entries.clone());
+        let idx: Vec<usize> = (0..picked.len()).collect();
+        sign_p2pk(&mut mtx, k, &idx);
+        mtx.tx.finalize();
+        Ok((mtx.tx, entries))
+    })
+}
+
+/// Mint a vault and one token output (all units to `k`) in one transaction, and prove it with
+/// `verify_mint` before returning. Output 0 = vault, 1 = token, 2 = change.
+pub fn build_vault_mint(
+    k: &Keypair,
+    utxos: &[Utxo],
+    plan: &VaultPlan,
+) -> Result<(Transaction, Vec<UtxoEntry>, [u8; 32]), String> {
+    let me = pay_to_address_script(&address_of(k));
+    let alloc = [Allocation {
+        owner: xonly(k),
+        units: plan.units,
+        kind: KIND_KEY,
+    }];
+    let mut token_id = [0u8; 32];
+    let (tx, entries) = with_fee(|fee| {
+        let need = plan.vault_kas + TOKEN_DUST + fee;
+        let (picked, total) = pick(utxos, need)?;
+        let inputs: Vec<TransactionInput> = picked
+            .iter()
+            .map(|(op, _)| {
+                TransactionInput::new_with_compute_budget(
+                    *op,
+                    vec![],
+                    0,
+                    exec::budget(&p2pk_placeholder()),
+                )
+            })
+            .collect();
+        let change = if total > need {
+            vec![TransactionOutput::new(total - need, me.clone())]
+        } else {
+            vec![]
+        };
+        let (tx, t) = build_mint(
+            inputs,
+            plan.vault_kas,
+            &plan.terms,
+            &alloc,
+            &plan.token_terms,
+            change,
+        );
+        token_id = t;
+        let entries: Vec<UtxoEntry> = picked.iter().map(|u| u.1.clone()).collect();
+        let mut mtx = MutableTransaction::with_entries(tx, entries.clone());
+        let idx: Vec<usize> = (0..picked.len()).collect();
+        sign_p2pk(&mut mtx, k, &idx);
+        mtx.tx.finalize();
+        Ok((mtx.tx, entries))
+    })?;
+    let redeem = token_redeem_with(&xonly(k), plan.units, KIND_KEY, &plan.token_terms);
+    let proof = verify_mint(&tx, &plan.terms, &[redeem])?;
+    if proof.total_units != plan.units {
+        return Err("supply proof does not match the plan".into());
+    }
+    Ok((tx, entries, token_id))
+}
+
+/// Send `units` of `k`'s M-watt token (UTXO `token`, holding `held`) to `to`, change back to `k`,
+/// paying the usage fee into the miner's fee box (`feebox_utxo`, last input -> last output) and
+/// the network fee from `k`'s plain coins.
+/// Outputs: 0 recipient token, [1 change token], KAS change, fee box (last).
+#[allow(clippy::too_many_arguments)]
+pub fn build_transfer(
+    k: &Keypair,
+    utxos: &[Utxo],
+    token: &Utxo,
+    held: i64,
+    token_terms: &TokenTerms,
+    to: [u8; 32],
+    units: i64,
+    feebox_utxo: &Utxo,
+) -> Result<(Transaction, Vec<UtxoEntry>), String> {
+    if units <= 0 || units > held {
+        return Err("bad amount".into());
+    }
+    let tid = token.1.covenant_id.ok_or("that UTXO is not M-watt")?;
+    let me_key = xonly(k);
+    let me = pay_to_address_script(&address_of(k));
+    let usage = usage_fee(units, token_terms) as u64;
+    let change_units = held - units;
+    let redeem = token_redeem_with(&me_key, held, KIND_KEY, token_terms);
+    let a = (&to, units, KIND_KEY);
+    let b = (change_units > 0).then_some((&me_key, change_units, KIND_KEY));
+    let placeholder = transfer_pushes(&[0u8; 65], a, b);
+    let token_budget =
+        exec::budget(&pay_to_script_hash_signature_script(redeem.clone(), placeholder).unwrap());
+    let box_sig = pay_to_script_hash_signature_script(
+        feebox::feebox_redeem(&token_terms.miner_key),
+        feebox::deposit_pushes(),
+    )
+    .unwrap();
+    with_fee(|fee| {
+        // The token's own dust covers the recipient's dust; a change token needs another.
+        let extra = if change_units > 0 { TOKEN_DUST } else { 0 };
+        let need = usage + fee + extra;
+        let (picked, total) = pick(utxos, need)?;
+        let mut inputs = vec![TransactionInput::new_with_compute_budget(
+            token.0,
+            vec![],
+            0,
+            token_budget,
+        )];
+        inputs.extend(picked.iter().map(|(op, _)| {
+            TransactionInput::new_with_compute_budget(
+                *op,
+                vec![],
+                0,
+                exec::budget(&p2pk_placeholder()),
+            )
+        }));
+        inputs.push(TransactionInput::new_with_compute_budget(
+            feebox_utxo.0,
+            box_sig.clone(),
+            0,
+            exec::budget(&box_sig),
+        ));
+        let bind = |mut o: TransactionOutput| {
+            o.covenant = Some(CovenantBinding::new(0, tid));
+            o
+        };
+        let mut outputs = vec![bind(TransactionOutput::new(
+            token.1.amount,
+            token_spk_with(&to, units, KIND_KEY, token_terms),
+        ))];
+        if change_units > 0 {
+            outputs.push(bind(TransactionOutput::new(
+                TOKEN_DUST,
+                token_spk_with(&me_key, change_units, KIND_KEY, token_terms),
+            )));
+        }
+        if total > need {
+            outputs.push(TransactionOutput::new(total - need, me.clone()));
+        }
+        outputs.push(TransactionOutput::new(
+            feebox_utxo.1.amount + usage,
+            feebox_utxo.1.script_public_key.clone(),
+        ));
+        let tx = Transaction::new(
+            TX_VERSION_TOCCATA,
+            inputs,
+            outputs,
+            0,
+            SUBNETWORK_ID_NATIVE,
+            0,
+            vec![],
+        );
+        let mut entries = vec![token.1.clone()];
+        entries.extend(picked.iter().map(|u| u.1.clone()));
+        entries.push(feebox_utxo.1.clone());
+        let mut mtx = MutableTransaction::with_entries(tx, entries.clone());
+        // Sign the plain coins, then the token (its signature covers the whole transaction).
+        let idx: Vec<usize> = (1..=picked.len()).collect();
+        sign_p2pk(&mut mtx, k, &idx);
+        let reused = SigHashReusedValuesUnsync::new();
+        let h = calc_schnorr_signature_hash(&mtx.as_verifiable(), 0, SIG_HASH_ALL, &reused);
+        let mut s = Secp256k1::new()
+            .sign_schnorr_no_aux_rand(&Message::from_digest(h.as_bytes()), k)
+            .serialize()
+            .to_vec();
+        s.push(SIG_HASH_ALL.to_u8());
+        mtx.tx.inputs[0].signature_script =
+            pay_to_script_hash_signature_script(redeem.clone(), transfer_pushes(&s, a, b)).unwrap();
+        mtx.tx.finalize();
+        Ok((mtx.tx, entries))
+    })
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use kaspa_consensus_core::tx::PopulatedTransaction;
+    use kaspa_txscript::{caches::Cache, covenants::CovenantsContext, EngineCtx, TxScriptEngine};
+    use secp256k1::SecretKey;
+
+    const KAS: u64 = 100_000_000;
+
+    fn key(b: u8) -> Keypair {
+        Keypair::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[b; 32]).unwrap())
+    }
+
+    fn verify(tx: &Transaction, entries: &[UtxoEntry]) -> Result<(), String> {
+        let ptx = PopulatedTransaction::new(tx, entries.to_vec());
+        let cov = CovenantsContext::from_tx(&ptx).map_err(|e| e.to_string())?;
+        for i in 0..tx.inputs.len() {
+            let cache = Cache::new(10);
+            let reused = SigHashReusedValuesUnsync::new();
+            let ctx = EngineCtx::new(&cache)
+                .with_reused(&reused)
+                .with_covenants_ctx(&cov);
+            let limit = tx.inputs[i].compute_commit.allowed_script_units();
+            TxScriptEngine::from_transaction_input_with_script_units_limit(
+                &ptx,
+                &tx.inputs[i],
+                i,
+                &entries[i],
+                ctx,
+                Default::default(),
+                limit,
+            )
+            .execute()
+            .map_err(|e| format!("input {i}: {e}"))?;
+        }
+        let ins: u64 = entries.iter().map(|e| e.amount).sum();
+        let outs: u64 = tx.outputs.iter().map(|o| o.value).sum();
+        if outs > ins {
+            return Err("spends more than it has".into());
+        }
+        required_fee(tx, entries)?;
+        Ok(())
+    }
+
+    #[test]
+    fn fee_box_then_mint_then_transfer() {
+        let me = key(7);
+        let bob = xonly(&key(8));
+        let oracles: Vec<[u8; 32]> = (1..=5).map(|i| xonly(&key(40 + i))).collect();
+        let spk = pay_to_address_script(&address_of(&me));
+        let coin = |n: u8, kas: u64| {
+            (
+                TransactionOutpoint::new(Hash::from_bytes([n; 32]), 0),
+                UtxoEntry::new(kas * KAS, spk.clone(), 5, false, None),
+            )
+        };
+
+        // 1. Fee box.
+        let (t1, e1) = build_feebox_create(&me, &[coin(1, 10)]).unwrap();
+        assert_eq!(verify(&t1, &e1), Ok(()));
+        let fee_box = (
+            TransactionOutpoint::new(t1.id(), 0),
+            UtxoEntry::new(
+                FEEBOX_START,
+                t1.outputs[0].script_public_key.clone(),
+                6,
+                false,
+                None,
+            ),
+        );
+
+        // 2. Mint 100 M-watt at $0.045/kWh, KAS $0.025: vault 270 KAS (1.5x of 180), token to me.
+        let plan = plan_vault(&me, &oracles, [9; 32], 1_000, 0.045, 0.025, 100.0, 1.232);
+        assert_eq!(plan.vault_kas, 270 * KAS);
+        let (t2, e2, tid) = build_vault_mint(&me, &[coin(2, 400)], &plan).unwrap();
+        assert_eq!(verify(&t2, &e2), Ok(()));
+        let token = (
+            TransactionOutpoint::new(t2.id(), 1),
+            UtxoEntry::new(
+                TOKEN_DUST,
+                t2.outputs[1].script_public_key.clone(),
+                7,
+                false,
+                Some(Hash::from_bytes(tid)),
+            ),
+        );
+
+        // 3. Send 30 M-watt to Bob: 30 transferred -> one tenth of the full fee into the fee box.
+        let (t3, e3) = build_transfer(
+            &me,
+            &[coin(3, 10)],
+            &token,
+            plan.units,
+            &plan.token_terms,
+            bob,
+            30_000,
+            &fee_box,
+        )
+        .unwrap();
+        assert_eq!(verify(&t3, &e3), Ok(()));
+        let gained = t3.outputs.last().unwrap().value - FEEBOX_START;
+        assert_eq!(gained as i64, plan.token_terms.fee_per_transfer / 10);
     }
 }

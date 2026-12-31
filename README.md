@@ -75,6 +75,9 @@ submits them. Testnet only: its key file holds testnet coins and is never printe
 6. Price beacon: `... -- oracles-keygen` (5 local testnet oracle keys; you act as all five),
    `... -- beacon-create 0.045` (KAS price in USD), `... -- beacon-update 0.044` (3 of 5 sign,
    the DAA must move forward), `... -- beacon-show`.
+7. Fee box and M-watt: `... -- feebox-create`, `... -- mint 100 0.045 0.025` (100 M-watt at
+   $0.045/kWh, KAS $0.025; the vault and token are minted in one transaction and `verify_mint` is
+   checked before sending), `... -- transfer <kaspatest:address> 30` (usage fee into your fee box).
 
 Every covenant transaction `mwatt-net` builds is first run through rusty-kaspa's script engine
 under the real compute-budget limits in its tests, so the node should see only valid spends.

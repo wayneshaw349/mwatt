@@ -2589,6 +2589,7 @@ dependencies = [
  "kaspa-rpc-core",
  "kaspa-txscript",
  "kaspa-wrpc-client",
+ "mwatt-core",
  "mwatt-covenant",
  "secp256k1",
  "tokio",

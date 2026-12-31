@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 mwatt-covenant = { path = "../mwatt-covenant" }
+mwatt-core = { path = "../mwatt-core" }
 kaspa-wrpc-client = "=2.3.0"
 kaspa-rpc-core = "=2.3.0"
 kaspa-addresses = "=2.3.0"
