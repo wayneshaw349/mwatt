@@ -157,6 +157,16 @@ otherwise output 1 pays the miner the remainder. Units are thousandths of an M-w
 Not yet: early close for multi-holder vaults, on-chain-enforced minting (wallets check at mint
 that `T` and `outstanding` match the tokens created), and a miner sweep for units never redeemed.
 
+## 11d. Pool covenant v1 (`mwatt-covenant::pool`)
+
+Pool UTXO (P2SH, covenant id `P`, KAS reserve = its amount) plus one M-watt UTXO owned by `P`
+(kind 2, reserve `y`). Swap layout: inputs 0 pool, 1 pool's M-watt, 2+ trader; outputs 0 pool's
+M-watt (`y'`), 1 trader's M-watt or KAS, 2 pool again (`x'`). The pool script requires: output 2
+has the same script and covenant id; input 1 is M-watt owned by `P`; its claim for output 0 is
+owned by `P`, kind 2, `n >= 1`; and constant product with a 0.3% fee: KAS in ->
+`(x + 0.997 dx) y' >= x y`, else M-watt in -> `x' (y + 0.997 dy) >= x y` (KAS scaled by 10,000
+sompi to fit 64 bits; pools up to about 90,000 KAS). Liquidity shares come in v2.
+
 ## 12. kWh price proof (v0, `mwatt-zk`)
 
 Groth16 over BN254, verified on Kaspa with `OP_ZKPRECOMPILE` tag `0x20`. Public inputs, in order:

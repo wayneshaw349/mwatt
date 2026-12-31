@@ -256,19 +256,32 @@ pub fn token_spk(owner: &[u8; 32], units: i64, kind: i64) -> ScriptPublicKey {
 /// One token output: (owner, units, kind).
 pub type TokenOut<'a> = (&'a [u8; 32], i64, i64);
 
+/// Units as a fixed 8-byte push, so a covenant-owned token's claims sit at fixed offsets in its
+/// signature script (the pool reads them there).
+fn u8b(u: i64) -> Vec<u8> {
+    serialize_i64(u, Some(8)).unwrap().to_vec()
+}
+
+/// Offsets inside a covenant-owned token's signature script (empty signature = 1 byte):
+/// owner A, units A, kind A and n.
+pub const CLAIM_OWNER_A: (i64, i64) = (45, 77);
+pub const CLAIM_UNITS_A: (i64, i64) = (78, 86);
+pub const CLAIM_KIND_A: (i64, i64) = (86, 87);
+pub const CLAIM_N: (i64, i64) = (87, 88);
+
 /// Signature-script pushes for a burn (redeeming units against a vault).
 pub fn burn_pushes(sig: &[u8], any_owner: &[u8; 32]) -> Vec<u8> {
     let mut s = ScriptBuilder::new();
     s.add_data(sig).unwrap();
     s.add_data(any_owner)
         .unwrap()
-        .add_i64(0)
+        .add_data(&u8b(0))
         .unwrap()
         .add_i64(KIND_KEY)
         .unwrap();
     s.add_data(any_owner)
         .unwrap()
-        .add_i64(0)
+        .add_data(&u8b(0))
         .unwrap()
         .add_i64(KIND_KEY)
         .unwrap();
@@ -288,13 +301,13 @@ pub fn transfer_pushes(sig: &[u8], a: TokenOut, b: Option<TokenOut>) -> Vec<u8> 
     let (ob, ub, kb) = b.unwrap_or((a.0, 0, KIND_KEY));
     s.add_data(ob)
         .unwrap()
-        .add_i64(ub)
+        .add_data(&u8b(ub))
         .unwrap()
         .add_i64(kb)
         .unwrap();
     s.add_data(a.0)
         .unwrap()
-        .add_i64(a.1)
+        .add_data(&u8b(a.1))
         .unwrap()
         .add_i64(a.2)
         .unwrap();
