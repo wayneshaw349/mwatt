@@ -211,6 +211,28 @@ inputs: output 0 is the vault again (same script and units outstanding) holding 
 `keep = owed(O)`, output 1 pays the miner at least `vault - keep - FEE_MAX` (> 0). Holders who
 have not redeemed lose nothing; a second sweep finds nothing to take.
 
+## 11g. Miner offers and the fee market (`mwatt-covenant::offer`)
+
+Each miner's backing waits on chain in an **offer** UTXO: `<quote_ppm8> <miner_key32> BODY`. The
+quote is his fee per term. Anyone can mint against an offer without the miner's signature; the
+offer's script checks the mint:
+
+- the offer is input 1 and the current price beacon is input 2, and the mint uses the beacon's
+  price `P` and DAA score `D` (the beacon is a single continuing UTXO, so this is the latest price);
+- the term starts no earlier than `D` and ends within 24 hours of it;
+- the miner locks exactly half of what holders are owed at `P` (`owed(O) / 2`), and the offer
+  continues at output `k` with what is left (at least 1 KAS);
+- the term fee is at least `owed x quote / 1,000,000`;
+- output 0 is this miner's vault (rebuilt from the per-mint fields and the miner's fixed vault
+  code) holding at least `owed + miner lock + 92% of the fee`.
+
+The vault keeps its per-mint fields (kWh price, term start and end, fee) in a fixed block at the
+start of its code, so the rest of its code is the same for every vault of one miner and the offer
+can rebuild it. The miner raises, lowers or withdraws his quote at any time with his signature;
+doing so spends the offer, so a pending mint against the old quote simply fails and can't be
+overcharged. Wallets pick the cheapest offer; the formula fee is the minimum a wallet accepts,
+and a quote below it is lifted to it.
+
 ## 11f. Term fee and the oracle nodes' fee box (`mwatt-covenant::nodebox`)
 
 The holder pays the term fee at mint. 92% stays in the vault (the miner receives it with the

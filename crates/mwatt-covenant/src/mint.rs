@@ -164,6 +164,10 @@ pub fn verify_mint(
     let mut auth: Option<u16> = None;
     for (i, o) in tx.outputs.iter().enumerate().skip(1) {
         if let Some(b) = o.covenant {
+            // The price beacon passing through (a mint against a miner's offer) is not a token.
+            if b.covenant_id.as_bytes() == vault.beacon_id {
+                continue;
+            }
             if b.covenant_id == vb.covenant_id {
                 return Err(format!("output {i} claims the vault's covenant id"));
             }

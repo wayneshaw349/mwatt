@@ -85,11 +85,30 @@ fn rest_with_len(
     token_redeem_len: i64,
 ) -> Result<Vec<u8>, ScriptBuilderError> {
     let mut b = ScriptBuilder::new();
-    // The term fee is committed in the script (no effect on spending rules).
-    b.add_i64(t.term_fee)?.add_op(OpDrop)?;
+    // The per-mint terms sit first, as fixed 8-byte pushes, so the code after them is the same
+    // for every vault of one miner (an offer can rebuild and check it; see `crate::offer`).
+    // They are read back from our own script where needed, so drop the pushed copies.
+    for v in [t.kwh_micro_usd, t.ends_at, t.opened_at, t.term_fee] {
+        b.add_data(&serialize_i64(v, Some(8)).unwrap())?;
+    }
+    b.add_op(Op2Drop)?.add_op(Op2Drop)?;
     // Entry: P D sig_{n-1} .. sig_0 path T O
     let n = t.oracle_keys.len() as i64;
     let redeem_len = HEADER_LEN as i64 + rest_len;
+    let field = |b: &mut ScriptBuilder, i: i64| -> Result<(), ScriptBuilderError> {
+        let off = HEADER_LEN as i64 + 9 * i + 1;
+        b.add_op(OpTxInputIndex)?
+            .add_op(OpDup)?
+            .add_op(OpTxInputScriptSigLen)?
+            .add_i64(redeem_len - off)?
+            .add_op(OpSub)?
+            .add_op(OpDup)?
+            .add_i64(8)?
+            .add_op(OpAdd)?
+            .add_op(OpTxInputScriptSigSubstr)?
+            .add_op(OpBin2Num)?;
+        Ok(())
+    };
     b.add_op(OpTxInputIndex)?
         .add_i64(0)?
         .add_op(OpNumEqualVerify)?;
@@ -100,10 +119,9 @@ fn rest_with_len(
     //       holders are owed at the term-end price. The vault continues unchanged with exactly
     //       that amount, so holders who have not redeemed yet lose nothing. =====
     b.add_op(OpDrop)?;
-    b.add_i64(n)?
-        .add_op(OpPick)?
-        .add_i64(t.ends_at)?
-        .add_op(OpNumEqualVerify)?;
+    b.add_i64(n)?.add_op(OpPick)?;
+    field(&mut b, 1)?;
+    b.add_op(OpNumEqualVerify)?;
     b.add_i64(n)?
         .add_op(OpPick)?
         .add_op(OpCheckLockTimeVerify)?;
@@ -132,12 +150,9 @@ fn rest_with_len(
         .add_op(OpNumEqualVerify)?;
     //   keep = owed(O) = (P/1000) * (O * kwh / 1000) / 1000
     b.add_i64(3)?.add_op(OpPick)?.add_i64(1000)?.add_op(OpDiv)?;
-    b.add_i64(1)?
-        .add_op(OpPick)?
-        .add_i64(t.kwh_micro_usd)?
-        .add_op(OpMul)?
-        .add_i64(1000)?
-        .add_op(OpDiv)?;
+    b.add_i64(1)?.add_op(OpPick)?;
+    field(&mut b, 0)?;
+    b.add_op(OpMul)?.add_i64(1000)?.add_op(OpDiv)?;
     b.add_op(OpMul)?.add_i64(1000)?.add_op(OpDiv)?;
     //   x = vault - keep - FEE_MAX > 0
     b.add_op(OpTxInputIndex)?
@@ -191,10 +206,9 @@ fn rest_with_len(
         .add_op(OpCheckLockTimeVerify)?;
     b.add_op(OpIf)?;
     // ---- Expiry: oracle signatures over the price for exactly ENDS_AT. ----
-    b.add_i64(n)?
-        .add_op(OpPick)?
-        .add_i64(t.ends_at)?
-        .add_op(OpNumEqualVerify)?;
+    b.add_i64(n)?.add_op(OpPick)?;
+    field(&mut b, 1)?;
+    b.add_op(OpNumEqualVerify)?;
     b.add_i64(n + 1)?
         .add_op(OpPick)?
         .add_i64(8)?
@@ -245,17 +259,13 @@ fn rest_with_len(
         .add_op(OpBin2Num)?;
     b.add_i64(n + 3)?.add_op(OpPick)?.add_op(OpNumEqualVerify)?;
     b.add_op(Op2Drop)?;
-    b.add_i64(n)?
-        .add_op(OpPick)?
-        .add_i64(t.opened_at)?
-        .add_op(OpGreaterThanOrEqual)?
-        .add_op(OpVerify)?;
+    b.add_i64(n)?.add_op(OpPick)?;
+    field(&mut b, 2)?;
+    b.add_op(OpGreaterThanOrEqual)?.add_op(OpVerify)?;
     //   Only before the term ends (after it, the term-end price applies).
-    b.add_i64(n)?
-        .add_op(OpPick)?
-        .add_i64(t.ends_at)?
-        .add_op(OpLessThan)?
-        .add_op(OpVerify)?;
+    b.add_i64(n)?.add_op(OpPick)?;
+    field(&mut b, 1)?;
+    b.add_op(OpLessThan)?.add_op(OpVerify)?;
     //   owed_all = (P/1000) * (O * kwh / 1000) / 1000, with O read from our own header.
     b.add_i64(n + 1)?
         .add_op(OpPick)?
@@ -272,8 +282,8 @@ fn rest_with_len(
         .add_i64(8)?
         .add_op(OpAdd)?;
     b.add_op(OpTxInputScriptSigSubstr)?.add_op(OpBin2Num)?;
-    b.add_i64(t.kwh_micro_usd)?
-        .add_op(OpMul)?
+    field(&mut b, 0)?;
+    b.add_op(OpMul)?
         .add_i64(1000)?
         .add_op(OpDiv)?
         .add_op(OpMul)?
@@ -337,12 +347,9 @@ fn rest_with_len(
     // Stack: P D T O B   (B0 O1 T2 D3 P4)
     // owed = (P/1000) * (B * kwh / 1000) / 1000
     b.add_i64(4)?.add_op(OpPick)?.add_i64(1000)?.add_op(OpDiv)?;
-    b.add_i64(1)?
-        .add_op(OpPick)?
-        .add_i64(t.kwh_micro_usd)?
-        .add_op(OpMul)?
-        .add_i64(1000)?
-        .add_op(OpDiv)?;
+    b.add_i64(1)?.add_op(OpPick)?;
+    field(&mut b, 0)?;
+    b.add_op(OpMul)?.add_i64(1000)?.add_op(OpDiv)?;
     b.add_op(OpMul)?.add_i64(1000)?.add_op(OpDiv)?;
     // share = vault * B / O ; pay = min(owed, share)
     b.add_op(OpTxInputIndex)?.add_op(OpTxInputAmount)?;
@@ -436,6 +443,15 @@ fn rest_with_len(
         .add_op(OpTrue)?;
     b.add_op(OpEndIf)?;
     Ok(b.drain())
+}
+
+/// Bytes of the per-mint terms block at the start of `rest` (four 8-byte pushes).
+pub const TERMS_LEN: usize = 4 * 9;
+
+/// The vault's code after the terms block: identical for every vault with the same miner,
+/// oracles and beacon, whatever the price, term or fee.
+pub fn vault_body(t: &MultiVaultTerms, token_redeem_len: usize) -> Vec<u8> {
+    rest(t, token_redeem_len)[TERMS_LEN..].to_vec()
 }
 
 /// The vault's code and terms (everything after the header).

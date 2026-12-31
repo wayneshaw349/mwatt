@@ -33,6 +33,7 @@ pub mod feebox;
 pub mod mint;
 pub mod multi;
 pub mod nodebox;
+pub mod offer;
 pub mod pool;
 pub mod token;
 

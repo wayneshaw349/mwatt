@@ -81,6 +81,10 @@ submits them. Testnet only: its key file holds testnet coins and is never printe
    `... -- feebox-create`, `... -- mint 100 0.045 0.025` (100 M-watt at
    $0.045/kWh, KAS $0.025; the vault and token are minted in one transaction and `verify_mint` is
    checked before sending), `... -- transfer <kaspatest:address> 30` (usage fee into your fee box).
+   Miner offers: `... -- offer-create 0.2 300` puts 300 KAS of backing on offer at 0.2% a term;
+   `offer-quote 0.1` lowers (or raises) it, `offer-withdraw` takes it back. `beacon-update <kas_usd>`
+   then `mint-offer 20 0.045 --term 10` mints against the offer at the beacon price, with no
+   miner signature: the offer's script checks the fee, the backing and the vault.
    On testnet add `--term 10` to `mint` for a 10-minute term instead of 24 hours. The mint
    charges the term fee (`--term-fee`, default 0.3%): 92% stays in the vault for the miner, 8% goes
    to the oracle nodes' box, and `verify_mint` checks the nodes were paid.

@@ -577,6 +577,299 @@ pub fn build_vault_mint(
     Ok((tx, entries, token_id))
 }
 
+/// The vault template an offer commits to: `k` is paid the remainder; oracles and beacon fixed;
+/// per-mint fields zero (`multi::vault_body` ignores them).
+pub fn offer_template(
+    k: &Keypair,
+    oracle_keys: &[[u8; 32]],
+    beacon_id: [u8; 32],
+) -> MultiVaultTerms {
+    MultiVaultTerms {
+        kwh_micro_usd: 0,
+        ends_at: 0,
+        miner_spk: pay_to_address_script(&address_of(k)),
+        fee_max: 100_000,
+        oracle_keys: oracle_keys.to_vec(),
+        oracle_threshold: ORACLE_THRESHOLD,
+        opened_at: 0,
+        beacon_id,
+        term_fee: 0,
+    }
+}
+
+pub fn offer_spk_of(
+    k: &Keypair,
+    quote_ppm: i64,
+    t: &MultiVaultTerms,
+) -> kaspa_consensus_core::tx::ScriptPublicKey {
+    mwatt_covenant::offer::offer_spk(quote_ppm, &xonly(k), t, redeem_len())
+}
+
+/// Put `kas` sompi of backing on offer at `quote_ppm` per term. Output 0 = the offer.
+pub fn build_offer_create(
+    k: &Keypair,
+    utxos: &[Utxo],
+    t: &MultiVaultTerms,
+    quote_ppm: i64,
+    kas: u64,
+) -> Result<(Transaction, Vec<UtxoEntry>), String> {
+    let me = pay_to_address_script(&address_of(k));
+    let spk = offer_spk_of(k, quote_ppm, t);
+    with_fee(|fee| {
+        let (picked, total) = pick(utxos, kas + fee)?;
+        let inputs: Vec<TransactionInput> = picked
+            .iter()
+            .map(|(op, _)| {
+                TransactionInput::new_with_compute_budget(
+                    *op,
+                    vec![],
+                    0,
+                    exec::budget(&p2pk_placeholder()),
+                )
+            })
+            .collect();
+        let mut outputs = vec![TransactionOutput::new(kas, spk.clone())];
+        if total > kas + fee {
+            outputs.push(TransactionOutput::new(total - kas - fee, me.clone()));
+        }
+        let tx = Transaction::new(
+            TX_VERSION_TOCCATA,
+            inputs,
+            outputs,
+            0,
+            SUBNETWORK_ID_NATIVE,
+            0,
+            vec![],
+        );
+        let entries: Vec<UtxoEntry> = picked.iter().map(|u| u.1.clone()).collect();
+        let mut mtx = MutableTransaction::with_entries(tx, entries.clone());
+        let idx: Vec<usize> = (0..picked.len()).collect();
+        sign_p2pk(&mut mtx, k, &idx);
+        mtx.tx.finalize();
+        Ok((mtx.tx, entries))
+    })
+}
+
+/// The miner moves his offer: `Some(new_quote)` re-offers the same KAS at a new quote (raise or
+/// lower), `None` withdraws it to his address. The network fee comes out of the offer.
+pub fn build_offer_move(
+    k: &Keypair,
+    offer: &Utxo,
+    t: &MultiVaultTerms,
+    quote_ppm: i64,
+    new_quote: Option<i64>,
+) -> Result<(Transaction, Vec<UtxoEntry>), String> {
+    let redeem = mwatt_covenant::offer::offer_redeem(quote_ppm, &xonly(k), t, redeem_len());
+    let to = match new_quote {
+        Some(q) => offer_spk_of(k, q, t),
+        None => pay_to_address_script(&address_of(k)),
+    };
+    with_fee(|fee| {
+        let placeholder = pay_to_script_hash_signature_script(
+            redeem.clone(),
+            mwatt_covenant::offer::miner_pushes(&[0u8; 65]),
+        )
+        .unwrap();
+        let inputs = vec![TransactionInput::new_with_compute_budget(
+            offer.0,
+            vec![],
+            0,
+            exec::budget(&placeholder),
+        )];
+        let outputs = vec![TransactionOutput::new(offer.1.amount - fee, to.clone())];
+        let tx = Transaction::new(
+            TX_VERSION_TOCCATA,
+            inputs,
+            outputs,
+            0,
+            SUBNETWORK_ID_NATIVE,
+            0,
+            vec![],
+        );
+        let entries = vec![offer.1.clone()];
+        let mut mtx = MutableTransaction::with_entries(tx, entries.clone());
+        let reused = SigHashReusedValuesUnsync::new();
+        let h = calc_schnorr_signature_hash(&mtx.as_verifiable(), 0, SIG_HASH_ALL, &reused);
+        let mut sig = Secp256k1::new()
+            .sign_schnorr_no_aux_rand(&Message::from_digest(h.as_bytes()), k)
+            .serialize()
+            .to_vec();
+        sig.push(SIG_HASH_ALL.to_u8());
+        mtx.tx.inputs[0].signature_script = pay_to_script_hash_signature_script(
+            redeem.clone(),
+            mwatt_covenant::offer::miner_pushes(&sig),
+        )
+        .unwrap();
+        mtx.tx.finalize();
+        Ok((mtx.tx, entries))
+    })
+}
+
+/// Plan a mint against an offer at the beacon price `p` (sompi per USD) and DAA `d`. The fee is
+/// the miner's quote, lifted to `floor_ppm` (the formula minimum) if below it.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_offer_mint(
+    k: &Keypair,
+    t: &MultiVaultTerms,
+    p: i64,
+    d: i64,
+    kwh_usd: f64,
+    mwatt: f64,
+    full_fee_kwh: f64,
+    term_daa: i64,
+    quote_ppm: i64,
+    floor_ppm: i64,
+) -> (VaultPlan, i64) {
+    let units = (mwatt * 1000.0).round() as i64;
+    let mut terms = t.clone();
+    terms.kwh_micro_usd = (kwh_usd * 1e6).round() as i64;
+    terms.opened_at = d;
+    terms.ends_at = d + term_daa.min(mwatt_covenant::offer::MAX_TERM_DAA);
+    let owed = mwatt_covenant::multi::owed_for(units, terms.kwh_micro_usd, p);
+    let fee_ppm = quote_ppm.max(floor_ppm);
+    terms.term_fee = owed / 1000 * fee_ppm / 1000;
+    let miner_lock = owed / 2;
+    let miner_part = terms.term_fee - mwatt_covenant::nodebox::node_share(terms.term_fee);
+    let vault_kas = (owed + miner_lock + miner_part) as u64;
+    let kas_usd = 1e8 / p as f64;
+    let fee = mwatt_core::fee::transfer_fee_sompi(full_fee_kwh, kwh_usd, kas_usd);
+    (
+        VaultPlan {
+            terms,
+            token_terms: TokenTerms {
+                miner_key: xonly(k),
+                fee_per_transfer: fee,
+            },
+            units,
+            vault_kas,
+        },
+        miner_lock,
+    )
+}
+
+/// Mint against a miner's offer: input 0 = holder coins (more after the beacon), input 1 = the
+/// offer, input 2 = the beacon, last input = the nodes' box. Outputs: vault, tokens, the
+/// continuing offer, the beacon, change, the nodes' box.
+#[allow(clippy::too_many_arguments)]
+pub fn build_offer_mint(
+    holder: &Keypair,
+    utxos: &[Utxo],
+    plan: &VaultPlan,
+    miner_lock: i64,
+    miner_key: &[u8; 32],
+    quote_ppm: i64,
+    template: &MultiVaultTerms,
+    offer: &Utxo,
+    beacon: &Utxo,
+    p: i64,
+    d: i64,
+    node_box: &Utxo,
+) -> Result<(Transaction, Vec<UtxoEntry>, [u8; 32]), String> {
+    let nb_sig = pay_to_script_hash_signature_script(
+        mwatt_covenant::nodebox::nodebox_redeem(
+            &plan.terms.oracle_keys,
+            plan.terms.oracle_threshold,
+        ),
+        mwatt_covenant::nodebox::deposit_pushes(),
+    )
+    .unwrap();
+    let node_part = mwatt_covenant::nodebox::node_share(plan.terms.term_fee) as u64;
+    let me = pay_to_address_script(&address_of(holder));
+    let alloc = [Allocation {
+        owner: xonly(holder),
+        units: plan.units,
+        kind: KIND_KEY,
+    }];
+    let n_alloc = alloc.len();
+    let k_offer = 1 + n_alloc;
+    let k_beacon = k_offer + 1;
+    let cont = offer.1.amount - miner_lock as u64;
+    let beacon_id = beacon.1.covenant_id.ok_or("that UTXO is not the beacon")?;
+    let mut token_id = [0u8; 32];
+    let (tx, entries) = with_fee(|fee| {
+        let need = plan.vault_kas - miner_lock as u64 + TOKEN_DUST + node_part + fee;
+        let (picked, total) = pick(utxos, need)?;
+        let inputs: Vec<TransactionInput> = picked
+            .iter()
+            .map(|(op, _)| {
+                TransactionInput::new_with_compute_budget(
+                    *op,
+                    vec![],
+                    0,
+                    exec::budget(&p2pk_placeholder()),
+                )
+            })
+            .collect();
+        let mut extra = vec![
+            TransactionOutput::new(cont, offer.1.script_public_key.clone()),
+            TransactionOutput::new(beacon.1.amount, beacon.1.script_public_key.clone()),
+        ];
+        if total > need {
+            extra.push(TransactionOutput::new(total - need, me.clone()));
+        }
+        let (mut tx, t) = build_mint(
+            inputs,
+            plan.vault_kas,
+            &plan.terms,
+            &alloc,
+            &plan.token_terms,
+            extra,
+            Some(mwatt_covenant::mint::NodeBoxDeposit {
+                input: TransactionInput::new_with_compute_budget(
+                    node_box.0,
+                    nb_sig.clone(),
+                    0,
+                    exec::budget(&nb_sig),
+                ),
+                amount: node_box.1.amount,
+            }),
+        );
+        token_id = t;
+        let offer_sig = pay_to_script_hash_signature_script(
+            mwatt_covenant::offer::offer_redeem(quote_ppm, miner_key, template, redeem_len()),
+            mwatt_covenant::offer::back_pushes(&t, plan.units, &plan.terms, p, d, k_offer as i64),
+        )
+        .unwrap();
+        let beacon_sig = pay_to_script_hash_signature_script(
+            beacon::beacon_redeem(&plan.terms.oracle_keys, ORACLE_THRESHOLD, p, d),
+            beacon::use_pushes(k_beacon as i64),
+        )
+        .unwrap();
+        tx.inputs.insert(
+            1,
+            TransactionInput::new_with_compute_budget(offer.0, offer_sig, 0, OFFER_BUDGET),
+        );
+        tx.inputs.insert(
+            2,
+            TransactionInput::new_with_compute_budget(
+                beacon.0,
+                beacon_sig.clone(),
+                0,
+                exec::budget(&beacon_sig),
+            ),
+        );
+        tx.outputs[k_beacon].covenant = Some(CovenantBinding::new(2, beacon_id));
+        let mut entries = vec![picked[0].1.clone(), offer.1.clone(), beacon.1.clone()];
+        entries.extend(picked[1..].iter().map(|u| u.1.clone()));
+        entries.push(node_box.1.clone());
+        let mut mtx = MutableTransaction::with_entries(tx, entries.clone());
+        let mut idx = vec![0usize];
+        idx.extend(3..3 + picked.len() - 1);
+        sign_p2pk(&mut mtx, holder, &idx);
+        mtx.tx.finalize();
+        Ok((mtx.tx, entries))
+    })?;
+    let redeem = token_redeem_with(&xonly(holder), plan.units, KIND_KEY, &plan.token_terms);
+    let proof = verify_mint(&tx, &plan.terms, &[redeem], Some(node_box.1.amount))?;
+    if proof.total_units != plan.units {
+        return Err("supply proof does not match the plan".into());
+    }
+    Ok((tx, entries, token_id))
+}
+
+/// Compute budget for an offer input (no signatures, but it rebuilds and hashes the vault script).
+pub const OFFER_BUDGET: u16 = 20;
+
 /// Send `units` of `k`'s M-watt token (UTXO `token`, holding `held`) to `to`, change back to `k`,
 /// paying the usage fee into the miner's fee box (`feebox_utxo`, last input -> last output) and
 /// the network fee from `k`'s plain coins.
@@ -1254,6 +1547,126 @@ mod lifecycle_tests {
                 None,
             ),
         )
+    }
+
+    #[test]
+    fn miner_offers_then_a_holder_mints_against_it() {
+        let miner = key(7);
+        let holder = key(8);
+        let oracles: Vec<[u8; 32]> = (1..=5).map(|i| xonly(&key(40 + i))).collect();
+        let coin = |k: &Keypair, n: u8, kas: u64| {
+            (
+                TransactionOutpoint::new(Hash::from_bytes([n; 32]), 0),
+                UtxoEntry::new(
+                    kas * KAS,
+                    pay_to_address_script(&address_of(k)),
+                    5,
+                    false,
+                    None,
+                ),
+            )
+        };
+        // Beacon at KAS $0.025, DAA 1,000.
+        let p = 4_000_000_000i64;
+        let d = 1_000i64;
+        let (tb, _, bid) =
+            build_beacon_create(&miner, &[coin(&miner, 1, 10)], &oracles, p, d).unwrap();
+        let beacon = (
+            TransactionOutpoint::new(tb.id(), 0),
+            UtxoEntry::new(
+                BEACON_KAS,
+                tb.outputs[0].script_public_key.clone(),
+                6,
+                false,
+                Some(bid),
+            ),
+        );
+        let t = offer_template(&miner, &oracles, bid.as_bytes());
+        // The miner offers 500 KAS of backing at 0.2% a term.
+        let (to, eo) =
+            build_offer_create(&miner, &[coin(&miner, 2, 600)], &t, 2_000, 500 * KAS).unwrap();
+        assert_eq!(verify(&to, &eo), Ok(()));
+        let offer = (
+            TransactionOutpoint::new(to.id(), 0),
+            UtxoEntry::new(
+                500 * KAS,
+                to.outputs[0].script_public_key.clone(),
+                6,
+                false,
+                None,
+            ),
+        );
+        // He lowers it to 0.1%, then back up to 0.2% (any quote, any time).
+        let (tm, em) = build_offer_move(&miner, &offer, &t, 2_000, Some(1_000)).unwrap();
+        assert_eq!(verify(&tm, &em), Ok(()));
+        let (tm2, em2) = build_offer_move(
+            &miner,
+            &(
+                TransactionOutpoint::new(tm.id(), 0),
+                UtxoEntry::new(
+                    tm.outputs[0].value,
+                    tm.outputs[0].script_public_key.clone(),
+                    7,
+                    false,
+                    None,
+                ),
+            ),
+            &t,
+            1_000,
+            Some(2_000),
+        )
+        .unwrap();
+        assert_eq!(verify(&tm2, &em2), Ok(()));
+        let offer = (
+            TransactionOutpoint::new(tm2.id(), 0),
+            UtxoEntry::new(
+                tm2.outputs[0].value,
+                tm2.outputs[0].script_public_key.clone(),
+                8,
+                false,
+                None,
+            ),
+        );
+        // A holder mints 100 M-watt against it; the formula floor (0.075%) is below the quote.
+        let (plan, lock) =
+            plan_offer_mint(&holder, &t, p, d, 0.045, 100.0, 1.232, TERM_DAA, 2_000, 750);
+        assert_eq!(
+            plan.terms.term_fee,
+            180 * KAS as i64 / 1000 * 2_000 / 1000 / 1000 * 1000
+        );
+        let nb = node_box_for(&oracles);
+        let (tx, entries, _) = build_offer_mint(
+            &holder,
+            &[coin(&holder, 3, 400)],
+            &plan,
+            lock,
+            &xonly(&miner),
+            2_000,
+            &t,
+            &offer,
+            &beacon,
+            p,
+            d,
+            &nb,
+        )
+        .unwrap();
+        assert_eq!(verify(&tx, &entries), Ok(()));
+        // The miner locked exactly half the holder's 180 KAS; his offer continues with the rest.
+        assert_eq!(lock, 90 * KAS as i64);
+        assert_eq!(tx.outputs[2].value, offer.1.amount - 90 * KAS);
+        // Withdraw what is left.
+        let rest = (
+            TransactionOutpoint::new(tx.id(), 2),
+            UtxoEntry::new(
+                tx.outputs[2].value,
+                tx.outputs[2].script_public_key.clone(),
+                9,
+                false,
+                None,
+            ),
+        );
+        let (tw, ew) = build_offer_move(&miner, &rest, &t, 2_000, None).unwrap();
+        assert_eq!(verify(&tw, &ew), Ok(()));
     }
 
     #[test]

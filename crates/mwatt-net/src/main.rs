@@ -15,6 +15,8 @@
 //!   mwatt-net beacon-create <kas_usd>   put the price beacon on chain
 //!   mwatt-net beacon-update <kas_usd>   post a newer price (3 of 5 oracles sign)
 //!   mwatt-net beacon-show               what this folder's beacon holds
+//!   mwatt-net offer-create <q%> <kas>   put backing on offer at your quote (offer-quote / offer-withdraw)
+//!   mwatt-net mint-offer <mwatt> <kwh>  mint against the offer at the beacon price, no miner signature
 //!   mwatt-net nodebox-create            open the oracle nodes' fee box (their 8% of term fees)
 //!   mwatt-net feebox-create             open your miner fee box (usage fees collect there)
 //!   mwatt-net mint <mwatt> <kwh> <kas>  mint a vault + your M-watt (supply proof checked first)
@@ -781,6 +783,224 @@ async fn main() {
                 cov::FEEBOX_START as f64 / 1e8
             );
         }
+        Some("offer-create") => {
+            let pct = f64_arg(
+                &o,
+                1,
+                "offer-create <quote_percent_per_term> <kas>   e.g. offer-create 0.2 300",
+            );
+            let kas = f64_arg(&o, 2, "offer-create <quote_percent_per_term> <kas>");
+            let quote = (pct * 10_000.0).round() as i64;
+            let (bid, _, _, _) = load_beacon();
+            let k = load_key();
+            let keys: Vec<[u8; 32]> = load_oracles().iter().map(cov::xonly).collect();
+            let t = cov::offer_template(&k, &keys, bid.as_bytes());
+            let c = connect(&o).await;
+            let u = utxos_of(&c, &address_of(&k)).await;
+            let amount = (kas * 1e8).round() as u64;
+            let (tx, _) =
+                cov::build_offer_create(&k, &u, &t, quote, amount).unwrap_or_else(|e| die(&e));
+            let id = c
+                .submit_transaction(RpcTransaction::from(&tx), false)
+                .await
+                .unwrap_or_else(|e| die(&format!("node refused: {e}")));
+            state_set(&[
+                ("offer_tx", hex::encode(id.as_bytes())),
+                ("offer_index", "0".into()),
+                ("offer_kas", amount.to_string()),
+                ("offer_quote", quote.to_string()),
+            ]);
+            println!("offered {kas} KAS of backing at {pct}% a term - tx {id}");
+        }
+        Some("offer-quote") | Some("offer-withdraw") => {
+            let withdraw = o.args[0] == "offer-withdraw";
+            let new_quote = if withdraw {
+                None
+            } else {
+                Some(
+                    (f64_arg(
+                        &o,
+                        1,
+                        "offer-quote <new_percent_per_term>   (raise or lower)",
+                    ) * 10_000.0)
+                        .round() as i64,
+                )
+            };
+            let (bid, _, _, _) = load_beacon();
+            let k = load_key();
+            let keys: Vec<[u8; 32]> = load_oracles().iter().map(cov::xonly).collect();
+            let t = cov::offer_template(&k, &keys, bid.as_bytes());
+            let quote: i64 = need("offer_quote").parse().unwrap();
+            let offer = (
+                TransactionOutpoint::new(
+                    hash_of(&need("offer_tx")),
+                    need("offer_index").parse().unwrap(),
+                ),
+                UtxoEntry::new(
+                    need("offer_kas").parse().unwrap(),
+                    cov::offer_spk_of(&k, quote, &t),
+                    0,
+                    false,
+                    None,
+                ),
+            );
+            let c = connect(&o).await;
+            let (tx, _) =
+                cov::build_offer_move(&k, &offer, &t, quote, new_quote).unwrap_or_else(|e| die(&e));
+            let id = c
+                .submit_transaction(RpcTransaction::from(&tx), false)
+                .await
+                .unwrap_or_else(|e| die(&format!("node refused: {e}")));
+            match new_quote {
+                Some(q) => {
+                    state_set(&[
+                        ("offer_tx", hex::encode(id.as_bytes())),
+                        ("offer_index", "0".into()),
+                        ("offer_kas", tx.outputs[0].value.to_string()),
+                        ("offer_quote", q.to_string()),
+                    ]);
+                    println!(
+                        "offer now {}% a term ({} before) - tx {id}",
+                        q as f64 / 1e4,
+                        quote as f64 / 1e4
+                    );
+                }
+                None => println!(
+                    "offer withdrawn: {:.4} KAS back to you - tx {id}",
+                    tx.outputs[0].value as f64 / 1e8
+                ),
+            }
+        }
+        Some("mint-offer") => {
+            let usage =
+                "mint-offer <mwatt> <kwh_usd>   (KAS price from the beacon; update it first)";
+            let mwatt = f64_arg(&o, 1, usage);
+            let kwh = f64_arg(&o, 2, usage);
+            let (bid, bop, p, d) = load_beacon();
+            let k = load_key();
+            let keys: Vec<[u8; 32]> = load_oracles().iter().map(cov::xonly).collect();
+            let t = cov::offer_template(&k, &keys, bid.as_bytes());
+            let c = connect(&o).await;
+            let now = c
+                .get_server_info()
+                .await
+                .unwrap_or_else(|e| die(&format!("{e}")))
+                .virtual_daa_score as i64;
+            let term_daa = o.term_minutes * 600;
+            if now - d > term_daa / 2 {
+                die("the beacon price is too old for this term - run `beacon-update <kas_usd>` first");
+            }
+            let quote: i64 = need("offer_quote").parse().unwrap();
+            let offer = (
+                TransactionOutpoint::new(
+                    hash_of(&need("offer_tx")),
+                    need("offer_index").parse().unwrap(),
+                ),
+                UtxoEntry::new(
+                    need("offer_kas").parse().unwrap(),
+                    cov::offer_spk_of(&k, quote, &t),
+                    0,
+                    false,
+                    None,
+                ),
+            );
+            let beacon = (
+                bop,
+                UtxoEntry::new(
+                    cov::BEACON_KAS,
+                    mwatt_covenant::beacon::beacon_spk(&keys, cov::ORACLE_THRESHOLD, p, d),
+                    0,
+                    false,
+                    Some(bid),
+                ),
+            );
+            let node_box = (
+                TransactionOutpoint::new(
+                    hash_of(&state_get("nodebox_tx").unwrap_or_else(|| {
+                        die("no node fee box yet - run `mwatt-net nodebox-create` first")
+                    })),
+                    need("nodebox_index").parse().unwrap(),
+                ),
+                UtxoEntry::new(
+                    need("nodebox_kas").parse().unwrap(),
+                    mwatt_covenant::nodebox::nodebox_spk(&keys, cov::ORACLE_THRESHOLD),
+                    0,
+                    false,
+                    None,
+                ),
+            );
+            let full_kwh = mwatt_core::fee::transfer_fee_kwh(224e15, 110.0, 20_000.0);
+            let floor = (o.term_fee_pct * 10_000.0).round() as i64;
+            let (plan, lock) =
+                cov::plan_offer_mint(&k, &t, p, d, kwh, mwatt, full_kwh, term_daa, quote, floor);
+            let u = utxos_of(&c, &address_of(&k)).await;
+            let (tx, _, tid) = cov::build_offer_mint(
+                &k,
+                &u,
+                &plan,
+                lock,
+                &cov::xonly(&k),
+                quote,
+                &t,
+                &offer,
+                &beacon,
+                p,
+                d,
+                &node_box,
+            )
+            .unwrap_or_else(|e| die(&e));
+            let id = c
+                .submit_transaction(RpcTransaction::from(&tx), false)
+                .await
+                .unwrap_or_else(|e| die(&format!("node refused: {e}")));
+            let nb_last = tx.outputs.len() - 1;
+            save_beacon(bid, TransactionOutpoint::new(id, 3), p, d);
+            state_set(&[
+                ("offer_tx", hex::encode(id.as_bytes())),
+                ("offer_index", "2".into()),
+                ("offer_kas", tx.outputs[2].value.to_string()),
+                ("term_fee", plan.terms.term_fee.to_string()),
+                ("nodebox_tx", hex::encode(id.as_bytes())),
+                ("nodebox_index", nb_last.to_string()),
+                ("nodebox_kas", tx.outputs[nb_last].value.to_string()),
+                ("mint_tx", hex::encode(id.as_bytes())),
+                ("token_id", hex::encode(tid)),
+                ("token_tx", hex::encode(id.as_bytes())),
+                ("token_index", "1".into()),
+                ("token_units", plan.units.to_string()),
+                ("token_kas", mwatt_covenant::mint::TOKEN_DUST.to_string()),
+                (
+                    "fee_per_transfer",
+                    plan.token_terms.fee_per_transfer.to_string(),
+                ),
+                ("opened_at", d.to_string()),
+                ("term_daa", (plan.terms.ends_at - d).to_string()),
+                ("kwh_micro_usd", plan.terms.kwh_micro_usd.to_string()),
+                ("vault_tx", hex::encode(id.as_bytes())),
+                ("vault_index", "0".into()),
+                ("vault_kas", plan.vault_kas.to_string()),
+                ("vault_units", plan.units.to_string()),
+                (
+                    "vault_id",
+                    hex::encode(tx.outputs[0].covenant.unwrap().covenant_id.as_bytes()),
+                ),
+            ]);
+            let fee_ppm = quote.max(floor);
+            println!(
+                "fee {}% (miner quote {}%, minimum {}%): {:.4} KAS, {:.4} to the miner, {:.4} to the oracle nodes",
+                fee_ppm as f64 / 1e4,
+                quote as f64 / 1e4,
+                floor as f64 / 1e4,
+                plan.terms.term_fee as f64 / 1e8,
+                (plan.terms.term_fee - mwatt_covenant::nodebox::node_share(plan.terms.term_fee)) as f64 / 1e8,
+                mwatt_covenant::nodebox::node_share(plan.terms.term_fee) as f64 / 1e8
+            );
+            println!(
+                "minted {mwatt} M-watt against the offer (no miner signature needed) - miner locked {:.4} KAS, vault {:.4} KAS, tx {id}",
+                lock as f64 / 1e8,
+                plan.vault_kas as f64 / 1e8
+            );
+        }
         Some("mint") => {
             let mwatt = f64_arg(
                 &o,
@@ -1183,7 +1403,7 @@ async fn main() {
             println!("mwatt-net - M-watt testnet tool (TESTNET ONLY)\n");
             println!("  keygen | address | status | balance | send <address> <kas> | budgets");
             println!("  oracles-keygen | beacon-create <kas_usd> | beacon-update <kas_usd> | beacon-show");
-            println!("  nodebox-create | feebox-create | mint <mwatt> <kwh_usd> <kas_usd> | transfer <kaspatest:address> <mwatt> | redeem <kas_usd>");
+            println!("  offer-create | offer-quote | offer-withdraw | mint-offer | nodebox-create | feebox-create | mint <mwatt> <kwh_usd> <kas_usd> | transfer <kaspatest:address> <mwatt> | redeem <kas_usd>");
             println!("  pool-create <mwatt> <kas> | buy <kas> | sell");
             println!("  options: --public (use a community testnet node) | --rpc ws://127.0.0.1:17210   --net 10|12   --fee <sompi>   --term <minutes> (mint; default 1440)   --term-fee <percent> (mint; default 0.3)");
         }
