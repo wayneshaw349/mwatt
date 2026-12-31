@@ -11,7 +11,7 @@
 //!
 //! * spends the vault as input 0 and burns every M-watt (`T`) input in the transaction
 //!   (no `T` outputs); `B` = the burned units, read from the tokens' own scripts;
-//! * carries two oracle signatures over the price for exactly `ENDS_AT` (the 4-hour average),
+//! * carries signatures from `threshold` oracle keys (e.g. 3 of 5) over the price for exactly `ENDS_AT` (the 4-hour average),
 //!   in a transaction whose lock time has reached it;
 //! * pays output 0 at least `min(owed(B), vault x B / outstanding)` (full kWh value, or a pro-rata
 //!   share if the vault is below 100%); the burner chooses output 0's address and signs it;
@@ -42,7 +42,8 @@ pub struct MultiVaultTerms {
     /// Where the last redemption sends the miner's remainder.
     pub miner_spk: ScriptPublicKey,
     pub fee_max: i64,
-    pub oracle_keys: [[u8; 32]; 2],
+    pub oracle_keys: Vec<[u8; 32]>,
+    pub oracle_threshold: usize,
 }
 
 fn spk_bytes(spk: &ScriptPublicKey) -> Vec<u8> {
@@ -64,43 +65,34 @@ fn rest_with_len(
     token_redeem_len: i64,
 ) -> Result<Vec<u8>, ScriptBuilderError> {
     let mut b = ScriptBuilder::new();
-    // Entry: P D sigB sigA T O
+    // Entry: P D sig_{n-1} .. sig_0 T O
+    let n = t.oracle_keys.len() as i64;
     b.add_op(OpTxInputIndex)?
         .add_i64(0)?
         .add_op(OpNumEqualVerify)?;
-    // Price for exactly the term end, and the transaction may not predate it.
-    b.add_i64(4)?
+    b.add_op(OpToAltStack)?.add_op(OpToAltStack)?; // alt: O T
+                                                   // Price for exactly the term end, and the transaction may not predate it.
+    b.add_i64(n)?
         .add_op(OpPick)?
         .add_i64(t.ends_at)?
         .add_op(OpNumEqualVerify)?;
-    b.add_i64(4)?
+    b.add_i64(n)?
         .add_op(OpPick)?
         .add_op(OpCheckLockTimeVerify)?;
-    // H = blake2b(P8 || D8); two oracle signatures.
-    b.add_i64(5)?
+    // H = blake2b(P8 || D8); threshold of oracle signatures.
+    b.add_i64(n + 1)?
         .add_op(OpPick)?
         .add_i64(8)?
         .add_op(OpNum2Bin)?;
-    b.add_i64(5)?
+    b.add_i64(n + 1)?
         .add_op(OpPick)?
         .add_i64(8)?
         .add_op(OpNum2Bin)?;
     b.add_op(OpCat)?.add_op(OpBlake2b)?;
-    b.add_op(OpDup)?.add_op(OpToAltStack)?;
-    b.add_i64(3)?
-        .add_op(OpPick)?
-        .add_op(OpSwap)?
-        .add_data(&t.oracle_keys[0])?
-        .add_op(OpCheckSigFromStack)?
-        .add_op(OpVerify)?;
-    b.add_op(OpFromAltStack)?;
-    b.add_i64(4)?
-        .add_op(OpPick)?
-        .add_op(OpSwap)?
-        .add_data(&t.oracle_keys[1])?
-        .add_op(OpCheckSigFromStack)?
-        .add_op(OpVerify)?;
-    // Stack: P D sB sA T O.  Every T input is burned: no T outputs.
+    crate::oracle_threshold_check(&mut b, &t.oracle_keys, t.oracle_threshold)?;
+    crate::drop_n(&mut b, n)?;
+    b.add_op(OpFromAltStack)?.add_op(OpFromAltStack)?; // T O
+                                                       // Stack: P D T O.  Every T input is burned: no T outputs.
     b.add_i64(1)?
         .add_op(OpPick)?
         .add_op(OpCovOutputCount)?
@@ -145,9 +137,9 @@ fn rest_with_len(
         .add_op(OpPick)?
         .add_op(OpLessThanOrEqual)?
         .add_op(OpVerify)?;
-    // Stack: P D sB sA T O B   (B0 O1 T2 sA3 sB4 D5 P6)
+    // Stack: P D T O B   (B0 O1 T2 D3 P4)
     // owed = (P/1000) * (B * kwh / 1000) / 1000
-    b.add_i64(6)?.add_op(OpPick)?.add_i64(1000)?.add_op(OpDiv)?;
+    b.add_i64(4)?.add_op(OpPick)?.add_i64(1000)?.add_op(OpDiv)?;
     b.add_i64(1)?
         .add_op(OpPick)?
         .add_i64(t.kwh_micro_usd)?
@@ -240,9 +232,8 @@ fn rest_with_len(
     b.add_op(OpDrop)?;
     b.add_op(OpEndIf)?;
     b.add_op(OpEndIf)?;
-    // Stack: P D sB sA T O B
+    // Stack: P D T O B
     b.add_op(Op2Drop)?
-        .add_op(Op2Drop)?
         .add_op(Op2Drop)?
         .add_op(OpDrop)?
         .add_op(OpTrue)?;
@@ -289,17 +280,10 @@ pub fn redeem_signature_script(
     redeem: Vec<u8>,
     price: i64,
     daa: i64,
-    sig_a: &[u8; 64],
-    sig_b: &[u8; 64],
+    sigs: &[Option<[u8; 64]>],
 ) -> Vec<u8> {
     let mut b = ScriptBuilder::new();
-    b.add_i64(price)
-        .unwrap()
-        .add_i64(daa)
-        .unwrap()
-        .add_data(sig_b)
-        .unwrap()
-        .add_data(sig_a)
-        .unwrap();
+    b.add_i64(price).unwrap().add_i64(daa).unwrap();
+    crate::push_oracle_sigs(&mut b, sigs);
     pay_to_script_hash_signature_script(redeem, b.drain()).unwrap()
 }

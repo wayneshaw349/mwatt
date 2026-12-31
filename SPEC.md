@@ -117,18 +117,20 @@ through a locally signing command-line tool and this specification.
 
 A P2SH output per term. The settlement transaction's signature script pushes `P D sigB sigA path`:
 `P` = KAS price in sompi per US dollar (4-hour average), `D` = the DAA score it applies to,
-`sigA`/`sigB` = two oracle Schnorr signatures over `blake2b256(P8 || D8)`.
+`sig_0..sig_{n-1}` = one slot per oracle key (empty if that oracle is absent); at least
+`threshold` (e.g. 3 of 5) must be valid Schnorr signatures over `blake2b256(P8 || D8)`, each slot
+checked against its own key, so one oracle cannot fill several slots.
 
 - Vault must be input 0 (one vault per transaction).
 - Transaction lock time >= `D` (`OP_CHECKLOCKTIMEVERIFY`).
-- Both oracle signatures valid (`OP_CHECKSIGFROMSTACK`).
+- At least `threshold` oracle signatures valid (`OP_CHECKSIGFROMSTACK`, one per key).
 - `owed = (P / 1000) x value_micro_usd / 1000`.
 - Path 1 (expiry): `D == ENDS_AT`. Path 0 (early close): `D >= OPENED_AT`, `lock_time - D <= FRESHNESS_WINDOW` (so an old dip cannot be replayed after a recovery), and `vault x 100 <= owed x 110`.
 - Output 0: holder's script, amount >= `min(owed, vault)`.
 - Output 1: miner's script, amount >= `vault - paid - FEE_MAX` (skipped if that is not positive).
 
 Anyone may submit. Later versions: M-watt units as a covenant-ID token (KIP-20) with many holders
-per vault, and more oracle signers; a ZK proof only once Kaspa has a sound, hash-based verifier
+per vault, and a ZK proof only once Kaspa has a sound, hash-based verifier
 (BN254/Groth16 was deprecated in December 2026).
 
 ## 11b. M-watt token v2 (`mwatt-covenant::token`)
@@ -187,7 +189,7 @@ hubs and their median; `0.8 x prev <= price <= 1.2 x prev`. The proof cannot be 
 day or price. Setup here is for testing only; a deployment needs a multi-party trusted setup.
 
 Next, once a sound verifier exists: a zkTLS proof that the hub prices came from the NYISO, ERCOT
-and CAISO sites. Until then: more independent oracle signers (for example 3-of-5).
+and CAISO sites. Until then: the covenants accept a threshold of independent oracle signers (e.g. 3 of 5).
 
 ## 13. Invariants (tested)
 

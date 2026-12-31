@@ -48,7 +48,8 @@ fn world() -> W {
         ends_at: 87_400,
         miner_spk: spk(0xBB),
         fee_max: 10_000,
-        oracle_keys: [xonly(&oracles[0]), xonly(&oracles[1])],
+        oracle_keys: vec![xonly(&oracles[0]), xonly(&oracles[1])],
+        oracle_threshold: 2,
     };
     W { oracles, terms }
 }
@@ -139,7 +140,7 @@ fn redeem(
     let m = Message::from_digest(oracle_message(p, d));
     let sa = secp.sign_schnorr_no_aux_rand(&m, &w.oracles[0]).serialize();
     let sb = secp.sign_schnorr_no_aux_rand(&m, &w.oracles[1]).serialize();
-    inputs[0].signature_script = redeem_signature_script(v_redeem, p, d, &sa, &sb);
+    inputs[0].signature_script = redeem_signature_script(v_redeem, p, d, &[Some(sa), Some(sb)]);
     // Tokens: each owner signs the burn.
     for (i, (k, u)) in tokens.iter().enumerate() {
         let h = calc_schnorr_signature_hash(&mtx.as_verifiable(), i + 1, SIG_HASH_ALL, &reused);

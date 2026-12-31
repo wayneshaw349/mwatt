@@ -48,10 +48,11 @@ fn world() -> World {
         miner_spk: spk(0xBB),
         freshness_window: 600, // about one minute at 10 blocks per second
         fee_max: 10_000,
-        oracle_keys: [
+        oracle_keys: vec![
             oracles[0].x_only_public_key().0.serialize(),
             oracles[1].x_only_public_key().0.serialize(),
         ],
+        oracle_threshold: 2,
     };
     World {
         oracles,
@@ -77,7 +78,7 @@ fn settle(
     sigs: Option<[[u8; 64]; 2]>,
 ) -> Result<(), String> {
     let [sa, sb] = sigs.unwrap_or([sign(&w.oracles[0], p, d), sign(&w.oracles[1], p, d)]);
-    let sig_script = settle_signature_script(&w.params, p, d, &sa, &sb, path);
+    let sig_script = settle_signature_script(&w.params, p, d, &[Some(sa), Some(sb)], path);
     let input = TransactionInput::new(
         TransactionOutpoint::new(Default::default(), 0),
         sig_script,
