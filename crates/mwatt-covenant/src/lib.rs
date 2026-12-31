@@ -1,0 +1,205 @@
+//! The M-watt vault covenant in Kaspa script (KIP-17, active since the Toccata hard fork).
+//!
+//! One vault = one term for one holder, backed by one miner. The vault is a P2SH output whose
+//! redeem script enforces, with no keys held by anyone:
+//!
+//! * **Settlement at term end** (path 1): allowed only with an oracle price signed for exactly the
+//!   term's end (`D == ENDS_AT`), and only in a transaction whose lock time has reached `D`.
+//! * **Early close** (path 0): allowed with any signed oracle price from after the vault opened
+//!   that shows backing at or below 110%.
+//! * **Holders first:** output 0 must pay the holder at least `min(owed, vault)`, where
+//!   `owed = units x kWh price / KAS price` in KAS.
+//! * **Miner remainder:** output 1 must pay the miner at least `vault - paid - FEE_MAX`
+//!   (skipped when nothing is left, e.g. a vault below 100%).
+//! * **One vault per transaction:** the vault must be input 0, so two vaults cannot share one payout.
+//!
+//! Anyone (holder, miner, or a keeper bot) may submit the settlement; the script fixes where the
+//! KAS goes, so no one can redirect it. The units disappear because the vault UTXO is spent.
+//!
+//! **Oracle (v0):** two oracle keys sign `blake2b256(P || D)`, where `P` is the KAS price as sompi
+//! per US dollar (already averaged over 4 hours) and `D` the DAA score it applies to, each as an
+//! 8-byte little-endian script number. `OP_CHECKSIGFROMSTACK` verifies them. A later version
+//! replaces the signatures with a Groth16 proof checked by `OP_ZKPRECOMPILE` (KIP-16).
+//!
+//! **Network fee:** taken from the miner remainder (up to `FEE_MAX`). When the vault is below 100%
+//! the submitter adds another input to pay the fee.
+
+use kaspa_consensus_core::tx::ScriptPublicKey;
+use kaspa_txscript::opcodes::codes::*;
+use kaspa_txscript::script_builder::ScriptBuilder;
+use kaspa_txscript::{
+    pay_to_script_hash_script, pay_to_script_hash_signature_script, serialize_i64,
+};
+
+/// Spending path selector pushed by the submitter.
+pub const PATH_EXPIRY: i64 = 1;
+pub const PATH_EARLY_CLOSE: i64 = 0;
+
+/// Everything fixed when a vault is opened.
+#[derive(Clone, Debug)]
+pub struct VaultParams {
+    /// Holder's kWh value in micro-dollars: units x day-ahead kWh price (fixed at mint).
+    pub value_micro_usd: i64,
+    /// DAA score at which the vault opened (oldest acceptable early-close price).
+    pub opened_at: i64,
+    /// DAA score at which the term ends.
+    pub ends_at: i64,
+    /// Where the holder is paid.
+    pub holder_spk: ScriptPublicKey,
+    /// Where the miner's remainder goes.
+    pub miner_spk: ScriptPublicKey,
+    /// Largest network fee the miner remainder may cover, in sompi.
+    pub fee_max: i64,
+    /// The two oracle keys (x-only Schnorr public keys).
+    pub oracle_keys: [[u8; 32]; 2],
+}
+
+fn spk_bytes(spk: &ScriptPublicKey) -> Vec<u8> {
+    // Same encoding OP_TXOUTPUTSPK pushes: 2-byte big-endian version, then the script.
+    spk.version()
+        .to_be_bytes()
+        .into_iter()
+        .chain(spk.script().iter().copied())
+        .collect()
+}
+
+/// Message the oracle signs: blake2b-256 of P and D as 8-byte script numbers.
+pub fn oracle_message(price_sompi_per_usd: i64, daa: i64) -> [u8; 32] {
+    let mut data = serialize_i64(price_sompi_per_usd, Some(8))
+        .unwrap()
+        .to_vec();
+    data.extend_from_slice(&serialize_i64(daa, Some(8)).unwrap());
+    let h = blake2b_simd::Params::new().hash_length(32).hash(&data);
+    h.as_bytes().try_into().unwrap()
+}
+
+/// KAS owed for `value_micro_usd` at `price_sompi_per_usd`, exactly as the script computes it.
+pub fn owed_sompi(value_micro_usd: i64, price_sompi_per_usd: i64) -> i64 {
+    (price_sompi_per_usd / 1000) * value_micro_usd / 1000
+}
+
+/// Build the vault redeem script.
+pub fn vault_script(p: &VaultParams) -> Vec<u8> {
+    let mut b = ScriptBuilder::new();
+    let r = (|| -> Result<(), kaspa_txscript::script_builder::ScriptBuilderError> {
+        // Stack at entry: P D sigB sigA path   (path on top)
+        // Only input 0 may be a vault in a settlement transaction.
+        b.add_op(OpTxInputIndex)?
+            .add_i64(0)?
+            .add_op(OpNumEqualVerify)?;
+        // Save the path selector.
+        b.add_op(OpToAltStack)?;
+        // Transaction lock time must have reached D (no prices from the future).
+        b.add_i64(2)?
+            .add_op(OpPick)?
+            .add_op(OpCheckLockTimeVerify)?;
+        // H = blake2b(P8 || D8)
+        b.add_i64(3)?
+            .add_op(OpPick)?
+            .add_i64(8)?
+            .add_op(OpNum2Bin)?;
+        b.add_i64(3)?
+            .add_op(OpPick)?
+            .add_i64(8)?
+            .add_op(OpNum2Bin)?;
+        b.add_op(OpCat)?.add_op(OpBlake2b)?;
+        // Verify oracle signature A, keep H for B.
+        b.add_op(OpDup)?.add_op(OpToAltStack)?;
+        b.add_data(&p.oracle_keys[0])?
+            .add_op(OpCheckSigFromStack)?
+            .add_op(OpVerify)?;
+        // Verify oracle signature B.
+        b.add_op(OpFromAltStack)?
+            .add_data(&p.oracle_keys[1])?
+            .add_op(OpCheckSigFromStack)?
+            .add_op(OpVerify)?;
+        // Stack: P D  ->  D owed
+        b.add_op(OpSwap)?;
+        b.add_i64(1000)?
+            .add_op(OpDiv)?
+            .add_i64(p.value_micro_usd)?
+            .add_op(OpMul)?
+            .add_i64(1000)?
+            .add_op(OpDiv)?;
+        // Stack: D owed vault
+        b.add_op(OpTxInputIndex)?.add_op(OpTxInputAmount)?;
+        b.add_op(OpFromAltStack)?;
+        b.add_op(OpIf)?;
+        //   Expiry: the price must be for exactly the term end.
+        b.add_i64(2)?
+            .add_op(OpPick)?
+            .add_i64(p.ends_at)?
+            .add_op(OpNumEqualVerify)?;
+        b.add_op(OpElse)?;
+        //   Early close: price from after opening, and vault x 100 <= owed x 110.
+        b.add_i64(2)?
+            .add_op(OpPick)?
+            .add_i64(p.opened_at)?
+            .add_op(OpGreaterThanOrEqual)?
+            .add_op(OpVerify)?;
+        b.add_op(Op2Dup)?
+            .add_i64(100)?
+            .add_op(OpMul)?
+            .add_op(OpSwap)?
+            .add_i64(110)?
+            .add_op(OpMul)?;
+        b.add_op(OpLessThanOrEqual)?.add_op(OpVerify)?;
+        b.add_op(OpEndIf)?;
+        // pay = min(owed, vault). Stack: D owed vault pay
+        b.add_op(Op2Dup)?.add_op(OpMin)?;
+        // Output 0 goes to the holder and carries at least `pay`.
+        b.add_i64(0)?
+            .add_op(OpTxOutputSpk)?
+            .add_data(&spk_bytes(&p.holder_spk))?
+            .add_op(OpEqualVerify)?;
+        b.add_op(OpDup)?
+            .add_i64(0)?
+            .add_op(OpTxOutputAmount)?
+            .add_op(OpLessThanOrEqual)?
+            .add_op(OpVerify)?;
+        // x = vault - pay - FEE_MAX. Stack: D owed x
+        b.add_op(OpSub)?.add_i64(p.fee_max)?.add_op(OpSub)?;
+        b.add_op(OpDup)?.add_i64(0)?.add_op(OpGreaterThan)?;
+        b.add_op(OpIf)?;
+        //   Output 1 goes to the miner and carries at least x.
+        b.add_i64(1)?
+            .add_op(OpTxOutputSpk)?
+            .add_data(&spk_bytes(&p.miner_spk))?
+            .add_op(OpEqualVerify)?;
+        b.add_i64(1)?
+            .add_op(OpTxOutputAmount)?
+            .add_op(OpLessThanOrEqual)?
+            .add_op(OpVerify)?;
+        b.add_op(OpElse)?;
+        b.add_op(OpDrop)?;
+        b.add_op(OpEndIf)?;
+        b.add_op(Op2Drop)?.add_op(OpTrue)?;
+        Ok(())
+    })();
+    r.expect("vault script builds");
+    b.drain()
+}
+
+/// The vault's script public key (P2SH of the redeem script).
+pub fn vault_spk(p: &VaultParams) -> ScriptPublicKey {
+    pay_to_script_hash_script(&vault_script(p))
+}
+
+/// Signature script for a settlement: pushes P, D, both oracle signatures and the path, then the
+/// redeem script.
+pub fn settle_signature_script(
+    p: &VaultParams,
+    price_sompi_per_usd: i64,
+    daa: i64,
+    sig_a: &[u8; 64],
+    sig_b: &[u8; 64],
+    path: i64,
+) -> Vec<u8> {
+    let mut b = ScriptBuilder::new();
+    b.add_i64(price_sompi_per_usd).unwrap();
+    b.add_i64(daa).unwrap();
+    b.add_data(sig_b).unwrap();
+    b.add_data(sig_a).unwrap();
+    b.add_i64(path).unwrap();
+    pay_to_script_hash_signature_script(vault_script(p), b.drain()).unwrap()
+}

@@ -15,6 +15,7 @@ developer fee. M-watt is not a stablecoin, is not redeemable for dollars, and pr
 | `mwatt-core` | The rules engine: prices, the fee formula, miner backing offers, mint, transfer with usage fee, early close, settlement, rollover and pauses. This is the executable specification Kaspa covenant scripts must match. |
 | `mwatt-pool` | The constant-product (x * y = k) KAS <-> M-watt trading pool math, with liquidity shares and slippage limits. |
 | `mwatt-sim` | Crash tests run on the real rules engine. |
+| `mwatt-covenant` | The vault as real Kaspa script (KIP-17): settlement into KAS at term end, early close at 110%, holders paid first, miner remainder, one vault per transaction, two-key oracle signatures checked with `OP_CHECKSIGFROMSTACK`. Tested against rusty-kaspa's script engine (`kaspa-txscript` 2.3.0). |
 
 The full rules are in [SPEC.md](SPEC.md). The design paper explains the reasoning and simulation results.
 
@@ -38,9 +39,10 @@ The tests check, among other things, that:
 
 ## Status
 
-This is a model, not on-chain code. Kaspa covenant support for some pieces (zkTLS proof checking,
-mining proofs, parts of the pool) does not exist yet; SPEC.md marks what a covenant must enforce.
-Use testnet only.
+`mwatt-core` is the rules model. Kaspa's Toccata hard fork (June 2026) activated full covenants
+(KIP-17), on-chain Groth16 / RISC Zero proof verification (KIP-16) and covenant IDs (KIP-20), so the
+on-chain covenants are being built in `mwatt-covenant`, tested against rusty-kaspa's script engine.
+The ZK pieces (grid-price proofs, proofs of mining) come later. Use testnet only.
 
 ## Legal notice
 

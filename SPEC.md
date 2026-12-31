@@ -113,16 +113,33 @@ minted across the day so a slice expires each hour; expiring units are rolled ov
 fees, or settle into KAS inside the pool if no miner backs them. There is no front-end: access is
 through a locally signing command-line tool and this specification.
 
-## 11. Invariants (tested)
+## 11. Vault covenant (v0, `mwatt-covenant`)
+
+A P2SH output per term. The settlement transaction's signature script pushes `P D sigB sigA path`:
+`P` = KAS price in sompi per US dollar (4-hour average), `D` = the DAA score it applies to,
+`sigA`/`sigB` = two oracle Schnorr signatures over `blake2b256(P8 || D8)`.
+
+- Vault must be input 0 (one vault per transaction).
+- Transaction lock time >= `D` (`OP_CHECKLOCKTIMEVERIFY`).
+- Both oracle signatures valid (`OP_CHECKSIGFROMSTACK`).
+- `owed = (P / 1000) x value_micro_usd / 1000`.
+- Path 1 (expiry): `D == ENDS_AT`. Path 0 (early close): `D >= OPENED_AT` and `vault x 100 <= owed x 110`.
+- Output 0: holder's script, amount >= `min(owed, vault)`.
+- Output 1: miner's script, amount >= `vault - paid - FEE_MAX` (skipped if that is not positive).
+
+Anyone may submit. Later versions: M-watt units as a covenant-ID token (KIP-20) with many holders
+per vault, and a Groth16 proof (KIP-16) instead of oracle signatures.
+
+## 12. Invariants (tested)
 
 1. No KAS is created or destroyed: wallets + offers + vaults + node pool is constant.
 2. No unit outlives its term.
 3. Holders are paid before the miner.
 4. The fee a holder pays is the fee shown at mint.
 
-## 12. Open items
+## 13. Open items
 
 - **Data terms:** PJM's Data Miner terms forbid redistribution without PJM membership, so PJM is not
   used. Confirm the current terms of NYISO, ERCOT and CAISO before any launch.
-- Covenant scripts, zkTLS proof checking and mining proofs depend on Kaspa features not yet available.
+- Covenants (KIP-17), proof verification (KIP-16) and covenant IDs (KIP-20) are live since the Toccata hard fork (June 2026). The vault covenant is in `mwatt-covenant`; zkTLS grid-price proofs and mining proofs are still to be built, using Groth16 with patched RISC Zero tooling.
 - The command-line tool will be added once testnet covenant support allows real transactions.

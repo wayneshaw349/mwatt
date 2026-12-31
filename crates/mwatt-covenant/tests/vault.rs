@@ -1,0 +1,326 @@
+//! The vault covenant run through rusty-kaspa's own script engine (kaspa-txscript 2.3.0).
+
+use kaspa_consensus_core::hashing::sighash::SigHashReusedValuesUnsync;
+use kaspa_consensus_core::tx::{
+    PopulatedTransaction, ScriptPublicKey, Transaction, TransactionInput, TransactionOutpoint,
+    TransactionOutput, UtxoEntry,
+};
+use kaspa_txscript::caches::Cache;
+use kaspa_txscript::{EngineCtx, TxScriptEngine};
+use mwatt_covenant::*;
+use secp256k1::{Keypair, Message, Secp256k1, SecretKey};
+
+const SOMPI: i64 = 100_000_000;
+
+struct World {
+    oracles: [Keypair; 2],
+    params: VaultParams,
+    vault_amount: u64,
+}
+
+fn spk(tag: u8) -> ScriptPublicKey {
+    // A simple pay-to-pubkey style script; only its bytes matter here.
+    let mut s = vec![0x20];
+    s.extend([tag; 32]);
+    s.push(0xac);
+    ScriptPublicKey::from_vec(0, s)
+}
+
+fn price(kas_usd: f64) -> i64 {
+    (1e8 / kas_usd).round() as i64 // sompi per dollar
+}
+
+/// 100 M-watt at $0.045/kWh = $4.50 of kWh value, minted at KAS $0.0228.
+fn world() -> World {
+    let secp = Secp256k1::new();
+    let oracles = [
+        Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[11u8; 32]).unwrap()),
+        Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[22u8; 32]).unwrap()),
+    ];
+    let value_micro_usd = 4_500_000; // $4.50
+    let user_lock = owed_sompi(value_micro_usd, price(0.0228));
+    let vault_amount = (user_lock + user_lock / 2) as u64; // 1.5x
+    let params = VaultParams {
+        value_micro_usd,
+        opened_at: 1_000,
+        ends_at: 87_400, // one day of DAA score later (10 per second)
+        holder_spk: spk(0xAA),
+        miner_spk: spk(0xBB),
+        fee_max: 10_000,
+        oracle_keys: [
+            oracles[0].x_only_public_key().0.serialize(),
+            oracles[1].x_only_public_key().0.serialize(),
+        ],
+    };
+    World {
+        oracles,
+        params,
+        vault_amount,
+    }
+}
+
+fn sign(kp: &Keypair, p: i64, d: i64) -> [u8; 64] {
+    let secp = Secp256k1::new();
+    let msg = Message::from_digest(oracle_message(p, d));
+    secp.sign_schnorr_no_aux_rand(&msg, kp).serialize()
+}
+
+/// Build and run a settlement. `outputs` = (spk, amount).
+fn settle(
+    w: &World,
+    p: i64,
+    d: i64,
+    path: i64,
+    lock_time: u64,
+    outputs: Vec<(ScriptPublicKey, u64)>,
+    sigs: Option<[[u8; 64]; 2]>,
+) -> Result<(), String> {
+    let [sa, sb] = sigs.unwrap_or([sign(&w.oracles[0], p, d), sign(&w.oracles[1], p, d)]);
+    let sig_script = settle_signature_script(&w.params, p, d, &sa, &sb, path);
+    let input = TransactionInput::new(
+        TransactionOutpoint::new(Default::default(), 0),
+        sig_script,
+        0,
+        4,
+    );
+    let outs = outputs
+        .into_iter()
+        .map(|(s, v)| TransactionOutput::new(v, s))
+        .collect();
+    let tx = Transaction::new(
+        1,
+        vec![input.clone()],
+        outs,
+        lock_time,
+        Default::default(),
+        0,
+        vec![],
+    );
+    let utxo = UtxoEntry::new(w.vault_amount, vault_spk(&w.params), 0, false, None);
+    let ptx = PopulatedTransaction::new(&tx, vec![utxo.clone()]);
+    let cache = Cache::new(100);
+    let reused = SigHashReusedValuesUnsync::new();
+    let mut vm = TxScriptEngine::from_transaction_input(
+        &ptx,
+        &input,
+        0,
+        &utxo,
+        EngineCtx::new(&cache).with_reused(&reused),
+        Default::default(),
+    );
+    vm.execute().map_err(|e| e.to_string())
+}
+
+#[test]
+fn settles_into_kas_at_term_end() {
+    let w = world();
+    let p = price(0.0221); // KAS fell 3%
+    let owed = owed_sompi(w.params.value_micro_usd, p);
+    assert!(
+        owed > 203 * SOMPI && owed < 204 * SOMPI,
+        "owed {}",
+        owed as f64 / 1e8
+    );
+    let rest = w.vault_amount as i64 - owed - w.params.fee_max;
+    let ok = settle(
+        &w,
+        p,
+        w.params.ends_at,
+        PATH_EXPIRY,
+        w.params.ends_at as u64,
+        vec![
+            (w.params.holder_spk.clone(), owed as u64),
+            (w.params.miner_spk.clone(), rest as u64),
+        ],
+        None,
+    );
+    assert_eq!(ok, Ok(()));
+}
+
+#[test]
+fn cannot_settle_before_term_end() {
+    let w = world();
+    let p = price(0.0221);
+    let owed = owed_sompi(w.params.value_micro_usd, p) as u64;
+    let rest = w.vault_amount - owed - 10_000;
+    let outs = vec![
+        (w.params.holder_spk.clone(), owed),
+        (w.params.miner_spk.clone(), rest),
+    ];
+    // Lock time one block before the end.
+    assert!(settle(
+        &w,
+        p,
+        w.params.ends_at,
+        PATH_EXPIRY,
+        w.params.ends_at as u64 - 1,
+        outs.clone(),
+        None
+    )
+    .is_err());
+    // A price signed for another moment is refused on the expiry path.
+    let d = w.params.ends_at + 600;
+    assert!(settle(&w, p, d, PATH_EXPIRY, d as u64, outs, None).is_err());
+}
+
+#[test]
+fn holder_cannot_be_underpaid_or_redirected() {
+    let w = world();
+    let p = price(0.0221);
+    let owed = owed_sompi(w.params.value_micro_usd, p) as u64;
+    let rest = w.vault_amount - owed - 10_000;
+    let lt = w.params.ends_at as u64;
+    // One sompi short.
+    assert!(settle(
+        &w,
+        p,
+        w.params.ends_at,
+        PATH_EXPIRY,
+        lt,
+        vec![
+            (w.params.holder_spk.clone(), owed - 1),
+            (w.params.miner_spk.clone(), rest + 1)
+        ],
+        None
+    )
+    .is_err());
+    // Paid to someone else.
+    assert!(settle(
+        &w,
+        p,
+        w.params.ends_at,
+        PATH_EXPIRY,
+        lt,
+        vec![(spk(0xCC), owed), (w.params.miner_spk.clone(), rest)],
+        None
+    )
+    .is_err());
+    // Miner's remainder taken.
+    assert!(settle(
+        &w,
+        p,
+        w.params.ends_at,
+        PATH_EXPIRY,
+        lt,
+        vec![(w.params.holder_spk.clone(), owed), (spk(0xCC), rest)],
+        None
+    )
+    .is_err());
+}
+
+#[test]
+fn fake_or_single_oracle_signature_is_refused() {
+    let w = world();
+    let real = price(0.0221);
+    let fake = price(0.0300); // a higher KAS price would shrink the holder's payout
+    let owed_fake = owed_sompi(w.params.value_micro_usd, fake) as u64;
+    let rest = w.vault_amount - owed_fake - 10_000;
+    let outs = vec![
+        (w.params.holder_spk.clone(), owed_fake),
+        (w.params.miner_spk.clone(), rest),
+    ];
+    let d = w.params.ends_at;
+    // Signatures over the real price, submitted with a fake price.
+    let sigs = [sign(&w.oracles[0], real, d), sign(&w.oracles[1], real, d)];
+    assert!(settle(&w, fake, d, PATH_EXPIRY, d as u64, outs.clone(), Some(sigs)).is_err());
+    // Only one oracle signed (the second signature is from the wrong key).
+    let sigs = [sign(&w.oracles[0], fake, d), sign(&w.oracles[0], fake, d)];
+    assert!(settle(&w, fake, d, PATH_EXPIRY, d as u64, outs, Some(sigs)).is_err());
+}
+
+#[test]
+fn early_close_at_or_below_110_percent() {
+    let w = world();
+    let d = 30_000;
+    // 1.5x backing x (0.0228 -> 0.0164) = about 108%: allowed.
+    let p = price(0.0164);
+    let owed = owed_sompi(w.params.value_micro_usd, p) as u64;
+    let rest = w.vault_amount - owed - 10_000;
+    assert_eq!(
+        settle(
+            &w,
+            p,
+            d,
+            PATH_EARLY_CLOSE,
+            d as u64,
+            vec![
+                (w.params.holder_spk.clone(), owed),
+                (w.params.miner_spk.clone(), rest)
+            ],
+            None
+        ),
+        Ok(())
+    );
+    // At about 125% backing the early close is refused.
+    let p = price(0.019);
+    let owed = owed_sompi(w.params.value_micro_usd, p) as u64;
+    let rest = w.vault_amount - owed - 10_000;
+    assert!(settle(
+        &w,
+        p,
+        d,
+        PATH_EARLY_CLOSE,
+        d as u64,
+        vec![
+            (w.params.holder_spk.clone(), owed),
+            (w.params.miner_spk.clone(), rest)
+        ],
+        None
+    )
+    .is_err());
+}
+
+#[test]
+fn below_100_percent_holder_gets_whole_vault_miner_nothing() {
+    let w = world();
+    let d = 30_000;
+    let p = price(0.0100); // backing about 66%
+    let owed = owed_sompi(w.params.value_micro_usd, p) as u64;
+    assert!(owed > w.vault_amount);
+    // Whole vault to the holder, no miner output needed.
+    assert_eq!(
+        settle(
+            &w,
+            p,
+            d,
+            PATH_EARLY_CLOSE,
+            d as u64,
+            vec![(w.params.holder_spk.clone(), w.vault_amount)],
+            None
+        ),
+        Ok(())
+    );
+    // Anything less than the whole vault is refused.
+    assert!(settle(
+        &w,
+        p,
+        d,
+        PATH_EARLY_CLOSE,
+        d as u64,
+        vec![(w.params.holder_spk.clone(), w.vault_amount - 1)],
+        None
+    )
+    .is_err());
+}
+
+#[test]
+fn prices_from_the_future_are_refused() {
+    let w = world();
+    let p = price(0.0164);
+    let owed = owed_sompi(w.params.value_micro_usd, p) as u64;
+    let rest = w.vault_amount - owed - 10_000;
+    // Price signed for DAA 30,000 but the transaction's lock time is earlier.
+    assert!(settle(
+        &w,
+        p,
+        30_000,
+        PATH_EARLY_CLOSE,
+        29_999,
+        vec![
+            (w.params.holder_spk.clone(), owed),
+            (w.params.miner_spk.clone(), rest)
+        ],
+        None
+    )
+    .is_err());
+}
