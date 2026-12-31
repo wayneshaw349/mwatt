@@ -136,9 +136,9 @@ pub enum RollStop {
     QuoteAboveCap,
 }
 
-/// Rollover runs at most this many terms in a row (the first included) unless renewed: about the
-/// point where daily fees at the minimum add up to a USDT round trip.
-pub const MAX_ROLL_TERMS: u32 = 4;
+/// Rollover runs at most this many terms in a row (the first included) unless renewed: with the
+/// usage fee included, past three days at the minimum a USDT round trip is cheaper.
+pub const MAX_ROLL_TERMS: u32 = 3;
 /// Rollover stops if the next term's fee is above this (0.15% a day: past it, USDT is cheaper
 /// within two days).
 pub const ROLL_QUOTE_CAP_PPM: Ppm = 1_500;

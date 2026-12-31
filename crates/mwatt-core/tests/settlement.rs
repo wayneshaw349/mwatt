@@ -323,14 +323,14 @@ fn miners_quote_their_own_fee_and_the_cheapest_is_used() {
 }
 
 #[test]
-fn rollover_stops_after_four_terms_unless_renewed() {
+fn rollover_stops_after_three_terms_unless_renewed() {
     let mut e = setup(0.05, 0.05);
     e.mint("alice", units(100.0), true).unwrap();
-    for _ in 0..3 {
+    for _ in 0..2 {
         hold(&mut e, 24, 0.05);
         assert_eq!(e.outstanding_units(), units(100.0), "still rolling");
     }
-    // Fourth term ends: settled to KAS, with the fees paid so far reported.
+    // Third term ends: settled to KAS, with the fees paid so far reported.
     let a0 = e.balance("alice");
     hold(&mut e, 24, 0.05);
     assert_eq!(e.outstanding_units(), 0);

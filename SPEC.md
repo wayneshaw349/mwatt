@@ -213,8 +213,8 @@ have not redeemed lose nothing; a second sweep finds nothing to take.
 
 ## 11h. Rollover guardrails (wallet / `mwatt-core`)
 
-Rollover is opt-in. It runs at most 4 terms in a row (about where daily fees at the minimum add up
-to a USDT round trip) and stops early if the next term would cost more than 0.15% (a falling
+Rollover is opt-in. It runs at most 3 terms in a row (with the usage fee included, past three days at the
+minimum a USDT round trip is cheaper) and stops early if the next term would cost more than 0.15% (a falling
 market, where USDT is cheaper within two days). A stopped holder is paid at the ending term's kWh
 price like any other holder, and the wallet reports the fees paid over the rolled terms beside the
 USDT cost. Minting again renews it. The trading pool is exempt and always rolls, paid from its
