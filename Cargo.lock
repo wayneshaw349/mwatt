@@ -1725,6 +1725,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mwatt-cli"
+version = "0.1.0"
+dependencies = [
+ "mwatt-pool",
+]
+
+[[package]]
 name = "mwatt-core"
 version = "0.1.0"
 
@@ -1748,6 +1755,23 @@ name = "mwatt-sim"
 version = "0.1.0"
 dependencies = [
  "mwatt-core",
+]
+
+[[package]]
+name = "mwatt-zk"
+version = "0.1.0"
+dependencies = [
+ "ark-bn254",
+ "ark-ff",
+ "ark-groth16",
+ "ark-r1cs-std",
+ "ark-relations",
+ "ark-serialize",
+ "ark-snark",
+ "ark-std",
+ "kaspa-consensus-core",
+ "kaspa-txscript",
+ "rand 0.8.8",
 ]
 
 [[package]]

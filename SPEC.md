@@ -130,14 +130,24 @@ A P2SH output per term. The settlement transaction's signature script pushes `P 
 Anyone may submit. Later versions: M-watt units as a covenant-ID token (KIP-20) with many holders
 per vault, and a Groth16 proof (KIP-16) instead of oracle signatures.
 
-## 12. Invariants (tested)
+## 12. kWh price proof (v0, `mwatt-zk`)
+
+Groth16 over BN254, verified on Kaspa with `OP_ZKPRECOMPILE` tag `0x20`. Public inputs, in order:
+`price`, `prev`, `day`. Private witness: the three hub prices. Constraints: `price` is one of the
+hubs and their median; `0.8 x prev <= price <= 1.2 x prev`. The proof cannot be reused for another
+day or price. Setup here is for testing only; a deployment needs a multi-party trusted setup.
+
+Next: a zkTLS proof (a RISC Zero program checking TLSNotary presentations of the NYISO, ERCOT and
+CAISO responses, wrapped to Groth16) supplies the hub prices. It uses the same opcode and tag.
+
+## 13. Invariants (tested)
 
 1. No KAS is created or destroyed: wallets + offers + vaults + node pool is constant.
 2. No unit outlives its term.
 3. Holders are paid before the miner.
 4. The fee a holder pays is the fee shown at mint.
 
-## 13. Open items
+## 14. Open items
 
 - **Data terms:** PJM's Data Miner terms forbid redistribution without PJM membership, so PJM is not
   used. Confirm the current terms of NYISO, ERCOT and CAISO before any launch.

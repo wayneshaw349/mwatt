@@ -1,0 +1,13 @@
+[package]
+name = "mwatt-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local command-line tool for the M-watt trading pool (simulation; nothing is sent to any network)"
+
+[[bin]]
+name = "mwatt"
+path = "src/main.rs"
+
+[dependencies]
+mwatt-pool = { path = "../mwatt-pool" }

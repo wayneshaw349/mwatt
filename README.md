@@ -15,6 +15,8 @@ developer fee. M-watt is not a stablecoin, is not redeemable for dollars, and pr
 | `mwatt-core` | The rules engine: prices, the fee formula, miner backing offers, mint, transfer with usage fee, early close, settlement, rollover and pauses. This is the executable specification Kaspa covenant scripts must match. |
 | `mwatt-pool` | The constant-product (x * y = k) KAS <-> M-watt trading pool math, with liquidity shares and slippage limits. |
 | `mwatt-sim` | Crash tests run on the real rules engine. |
+| `mwatt-zk` | A Groth16 (BN254) proof that the day's kWh price is the median of the three hub prices and inside the +/-20% guard, bound to the term day. Verified inside Kaspa's script engine with `OP_ZKPRECOMPILE` (KIP-16, tag 0x20). The zkTLS step (proving the hub prices came from the grid operators' sites) plugs into the same verifier later. |
+| `mwatt-cli` | `mwatt pool ...`: a local command-line simulation of the trading pool (add/remove liquidity, quote, swap with a slippage limit). Sends nothing to any network. |
 | `mwatt-covenant` | The vault as real Kaspa script (KIP-17): settlement into KAS at term end, early close at 110%, holders paid first, miner remainder, one vault per transaction, two-key oracle signatures checked with `OP_CHECKSIGFROMSTACK`. Tested against rusty-kaspa's script engine (`kaspa-txscript` 2.3.0). |
 
 The full rules are in [SPEC.md](SPEC.md). The design paper explains the reasoning and simulation results.
@@ -26,6 +28,7 @@ Needs Rust 1.95 or newer (`rustup update stable`), because Kaspa's crates requir
 ```
 cargo test            # rules and invariants
 cargo run --release -p mwatt-sim   # crash tests
+cargo run -p mwatt-cli -- pool show   # trading pool CLI (local simulation)
 ```
 
 The tests check, among other things, that:
