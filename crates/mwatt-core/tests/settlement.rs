@@ -345,8 +345,8 @@ fn rollover_stops_after_three_terms_unless_renewed() {
     });
     assert_eq!(
         paid,
-        Some(4 * e.vaults[0].fee_ppm),
-        "four terms of fees reported"
+        Some(3 * e.vaults[0].fee_ppm),
+        "three terms of fees reported"
     );
     assert!(
         paid.unwrap() <= USDT_ROUND_TRIP_PPM,
