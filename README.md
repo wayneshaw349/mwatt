@@ -78,6 +78,9 @@ submits them. Testnet only: its key file holds testnet coins and is never printe
 7. Fee box and M-watt: `... -- feebox-create`, `... -- mint 100 0.045 0.025` (100 M-watt at
    $0.045/kWh, KAS $0.025; the vault and token are minted in one transaction and `verify_mint` is
    checked before sending), `... -- transfer <kaspatest:address> 30` (usage fee into your fee box).
+   On testnet add `--term 10` to `mint` for a 10-minute term instead of 24 hours.
+8. After the term: `... -- redeem 0.024` (3 of 5 oracles sign the KAS price for the term end; you
+   get your kWh value in KAS, and the vault stays open for other holders or pays the miner the rest).
 
 Every covenant transaction `mwatt-net` builds is first run through rusty-kaspa's script engine
 under the real compute-budget limits in its tests, so the node should see only valid spends.

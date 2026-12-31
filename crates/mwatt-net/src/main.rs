@@ -18,6 +18,7 @@
 //!   mwatt-net feebox-create             open your miner fee box (usage fees collect there)
 //!   mwatt-net mint <mwatt> <kwh> <kas>  mint a vault + your M-watt (supply proof checked first)
 //!   mwatt-net transfer <address> <mwatt> send M-watt; usage fee goes into your fee box
+//!   mwatt-net redeem <kas_usd>          after the term: cash your M-watt into KAS (oracles sign the price)
 //!
 //! Options: --rpc ws://127.0.0.1:17210 (your node's wRPC Borsh port), --net 10 | 12 (testnet).
 
@@ -54,6 +55,7 @@ struct Opts {
     rpc: String,
     net: u32,
     fee: u64,
+    term_minutes: i64,
     args: Vec<String>,
 }
 
@@ -62,6 +64,7 @@ fn opts() -> Opts {
         rpc: "ws://127.0.0.1:17210".into(),
         net: 10,
         fee: 20_000,
+        term_minutes: 1440,
         args: vec![],
     };
     let mut it = std::env::args().skip(1);
@@ -79,6 +82,12 @@ fn opts() -> Opts {
                     .next()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or_else(|| die("--fee <sompi>"))
+            }
+            "--term" => {
+                o.term_minutes = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_else(|| die("--term <minutes>"))
             }
             _ => o.args.push(a),
         }
@@ -571,6 +580,7 @@ async fn main() {
                 .virtual_daa_score as i64;
             // Full usage fee from the December 2026 network (224 PH/s, ~110 J/TH, ~20,000 tx/hour).
             let full_kwh = mwatt_core::fee::transfer_fee_kwh(224e15, 110.0, 20_000.0);
+            let term_daa = o.term_minutes * 600; // 10 blocks a second
             let plan = cov::plan_vault(
                 &k,
                 &keys,
@@ -580,6 +590,7 @@ async fn main() {
                 kas_usd,
                 mwatt,
                 full_kwh,
+                term_daa,
             );
             let u = utxos_of(&c, &address_of(&k)).await;
             let (tx, _, tid) = cov::build_vault_mint(&k, &u, &plan).unwrap_or_else(|e| die(&e));
@@ -599,7 +610,16 @@ async fn main() {
                     plan.token_terms.fee_per_transfer.to_string(),
                 ),
                 ("opened_at", d.to_string()),
+                ("term_daa", term_daa.to_string()),
                 ("kwh_micro_usd", plan.terms.kwh_micro_usd.to_string()),
+                ("vault_tx", hex::encode(id.as_bytes())),
+                ("vault_index", "0".into()),
+                ("vault_kas", plan.vault_kas.to_string()),
+                ("vault_units", plan.units.to_string()),
+                (
+                    "vault_id",
+                    hex::encode(tx.outputs[0].covenant.unwrap().covenant_id.as_bytes()),
+                ),
             ]);
             println!(
                 "minted {mwatt} M-watt (supply proof checked) - vault {:.4} KAS, tx {id}",
@@ -689,6 +709,128 @@ async fn main() {
                 paid as f64 / 1e8
             );
         }
+        Some("redeem") => {
+            let kas_usd = f64_arg(&o, 1, "redeem <kas_usd_at_term_end>   (after the term ends; 3 of 5 oracles sign that price)");
+            let p = (1e8 / kas_usd).round() as i64;
+            let (beacon_id, _, _, _) = load_beacon();
+            let k = load_key();
+            let oracles = load_oracles();
+            let keys: Vec<[u8; 32]> = oracles.iter().map(cov::xonly).collect();
+            let opened: i64 = need("opened_at").parse().unwrap();
+            let terms = mwatt_covenant::multi::MultiVaultTerms {
+                kwh_micro_usd: need("kwh_micro_usd").parse().unwrap(),
+                ends_at: opened + need("term_daa").parse::<i64>().unwrap(),
+                miner_spk: pay_to_address_script(&address_of(&k)),
+                fee_max: 100_000,
+                oracle_keys: keys,
+                oracle_threshold: cov::ORACLE_THRESHOLD,
+                opened_at: opened,
+                beacon_id: beacon_id.as_bytes(),
+            };
+            let token_terms = mwatt_covenant::token::TokenTerms {
+                miner_key: cov::xonly(&k),
+                fee_per_transfer: need("fee_per_transfer").parse().unwrap(),
+            };
+            let tid = hash_of(&need("token_id"));
+            let outstanding: i64 = need("vault_units").parse().unwrap();
+            let units: i64 = need("token_units").parse().unwrap();
+            if units <= 0 {
+                die("you hold no M-watt here");
+            }
+            let vault = cov::VaultState {
+                utxo: (
+                    TransactionOutpoint::new(
+                        hash_of(&need("vault_tx")),
+                        need("vault_index").parse().unwrap(),
+                    ),
+                    UtxoEntry::new(
+                        need("vault_kas").parse().unwrap(),
+                        mwatt_covenant::multi::vault_spk(
+                            &tid.as_bytes(),
+                            outstanding,
+                            &terms,
+                            mwatt_covenant::token::redeem_len(),
+                        ),
+                        0,
+                        false,
+                        Some(hash_of(&need("vault_id"))),
+                    ),
+                ),
+                token_id: tid.as_bytes(),
+                outstanding,
+                terms: terms.clone(),
+            };
+            let token = (
+                TransactionOutpoint::new(
+                    hash_of(&need("token_tx")),
+                    need("token_index").parse().unwrap(),
+                ),
+                UtxoEntry::new(
+                    need("token_kas").parse().unwrap(),
+                    mwatt_covenant::token::token_spk_with(
+                        &cov::xonly(&k),
+                        units,
+                        mwatt_covenant::token::KIND_KEY,
+                        &token_terms,
+                    ),
+                    0,
+                    false,
+                    Some(tid),
+                ),
+            );
+            let c = connect(&o).await;
+            let now = c
+                .get_server_info()
+                .await
+                .unwrap_or_else(|e| die(&format!("{e}")))
+                .virtual_daa_score as i64;
+            if now < terms.ends_at {
+                die(&format!(
+                    "the term ends at DAA {} (now {now}, about {} minutes left)",
+                    terms.ends_at,
+                    (terms.ends_at - now) / 600
+                ));
+            }
+            let (tx, _, pay) = cov::build_redeem(
+                &k,
+                &vault,
+                &token,
+                units,
+                &token_terms,
+                &oracles,
+                &[0, 1, 2],
+                p,
+            )
+            .unwrap_or_else(|e| die(&e));
+            let id = c
+                .submit_transaction(RpcTransaction::from(&tx), false)
+                .await
+                .unwrap_or_else(|e| die(&format!("node refused: {e}")));
+            let left = outstanding - units;
+            let mut st = vec![
+                ("token_units", "0".to_string()),
+                ("vault_units", left.to_string()),
+            ];
+            if left > 0 {
+                st.push(("vault_tx", hex::encode(id.as_bytes())));
+                st.push(("vault_index", "1".into()));
+                st.push(("vault_kas", tx.outputs[1].value.to_string()));
+            }
+            state_set(&st);
+            println!(
+                "redeemed {} M-watt for {:.4} KAS - tx {id}",
+                units as f64 / 1000.0,
+                pay as f64 / 1e8
+            );
+            if left > 0 {
+                println!(
+                    "the vault stays open for the other holders' {} M-watt",
+                    left as f64 / 1000.0
+                );
+            } else {
+                println!("last units redeemed - the miner received the remainder");
+            }
+        }
         Some("budgets") => {
             println!("Compute budget declared per covenant input = 2 + 10 x signatures checked");
             println!(
@@ -710,8 +852,8 @@ async fn main() {
             println!("mwatt-net - M-watt testnet tool (TESTNET ONLY)\n");
             println!("  keygen | address | status | balance | send <address> <kas> | budgets");
             println!("  oracles-keygen | beacon-create <kas_usd> | beacon-update <kas_usd> | beacon-show");
-            println!("  feebox-create | mint <mwatt> <kwh_usd> <kas_usd> | transfer <kaspatest:address> <mwatt>");
-            println!("  options: --rpc ws://127.0.0.1:17210   --net 10|12   --fee <sompi>");
+            println!("  feebox-create | mint <mwatt> <kwh_usd> <kas_usd> | transfer <kaspatest:address> <mwatt> | redeem <kas_usd>");
+            println!("  options: --rpc ws://127.0.0.1:17210   --net 10|12   --fee <sompi>   --term <minutes> (mint; default 1440)");
         }
     }
 }

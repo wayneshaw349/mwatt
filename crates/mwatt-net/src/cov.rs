@@ -351,6 +351,7 @@ use mwatt_covenant::token::{
 /// KAS a new fee box starts with (it must always keep at least 1 KAS).
 pub const FEEBOX_START: u64 = 200_000_000;
 /// A term is 24 hours of DAA score at 10 blocks per second.
+#[allow(dead_code)]
 pub const TERM_DAA: i64 = 864_000;
 
 /// Everything a testnet vault needs, as saved after minting.
@@ -373,13 +374,14 @@ pub fn plan_vault(
     kas_usd: f64,
     mwatt: f64,
     full_fee_kwh: f64,
+    term_daa: i64,
 ) -> VaultPlan {
     let units = (mwatt * 1000.0).round() as i64; // thousandths of an M-watt
     let user_kas = mwatt * kwh_usd / kas_usd; // KAS value of the kWh
     let vault_kas = (user_kas * 1.5 * 1e8).round() as u64; // holder 1.0x + miner 0.5x
     let terms = MultiVaultTerms {
         kwh_micro_usd: (kwh_usd * 1e6).round() as i64,
-        ends_at: d + TERM_DAA,
+        ends_at: d + term_daa,
         miner_spk: pay_to_address_script(&address_of(k)),
         fee_max: 100_000,
         oracle_keys: oracle_keys.to_vec(),
@@ -613,6 +615,120 @@ pub fn build_transfer(
     })
 }
 
+// ======================= redeem at term end =======================
+
+use mwatt_covenant::multi::{owed_for, redeem_signature_script, vault_redeem, vault_spk};
+use mwatt_covenant::token::{burn_pushes, redeem_len};
+
+/// The vault as it stands: its UTXO, its token id and units outstanding, and its terms.
+pub struct VaultState {
+    pub utxo: Utxo,
+    pub token_id: [u8; 32],
+    pub outstanding: i64,
+    pub terms: MultiVaultTerms,
+}
+
+/// Redeem all of `k`'s M-watt (`token`, holding `units`) at term end, at price `p` (sompi per USD)
+/// signed by the oracles in `signers` for exactly the term end.
+/// Inputs: 0 vault, 1 token (burned). Outputs: 0 payout to `k` (the kWh value, plus the token's
+/// dust, minus the network fee), 1 the vault again for the remaining holders (or the miner's
+/// remainder if these were the last units).
+#[allow(clippy::too_many_arguments)]
+pub fn build_redeem(
+    k: &Keypair,
+    vault: &VaultState,
+    token: &Utxo,
+    units: i64,
+    token_terms: &TokenTerms,
+    oracles: &[Keypair],
+    signers: &[usize],
+    p: i64,
+) -> Result<(Transaction, Vec<UtxoEntry>, u64), String> {
+    let t = &vault.terms;
+    let d = t.ends_at;
+    let vid = vault
+        .utxo
+        .1
+        .covenant_id
+        .ok_or("vault UTXO has no covenant id")?;
+    let secp = Secp256k1::new();
+    let msg = Message::from_digest(oracle_message(p, d));
+    let slots: Vec<Option<[u8; 64]>> = (0..oracles.len())
+        .map(|i| {
+            signers
+                .contains(&i)
+                .then(|| secp.sign_schnorr_no_aux_rand(&msg, &oracles[i]).serialize())
+        })
+        .collect();
+    let v_redeem = vault_redeem(&vault.token_id, vault.outstanding, t, redeem_len());
+    let v_sig = redeem_signature_script(v_redeem, p, d, &slots, mwatt_covenant::PATH_EXPIRY);
+    let me_key = xonly(k);
+    let t_redeem = token_redeem_with(&me_key, units, KIND_KEY, token_terms);
+    let t_budget = exec::budget(
+        &pay_to_script_hash_signature_script(t_redeem.clone(), burn_pushes(&[0u8; 65], &me_key))
+            .unwrap(),
+    );
+    let amount = vault.utxo.1.amount;
+    let owed = owed_for(units, t.kwh_micro_usd, p) as u64;
+    let share = (amount as u128 * units as u128 / vault.outstanding as u128) as u64;
+    let pay = owed.min(share);
+    let left = vault.outstanding - units;
+    let me = pay_to_address_script(&address_of(k));
+    let (tx, entries) = with_fee(|fee| {
+        if token.1.amount <= fee {
+            return Err("the token's dust does not cover the network fee".into());
+        }
+        let inputs = vec![
+            TransactionInput::new_with_compute_budget(
+                vault.utxo.0,
+                v_sig.clone(),
+                0,
+                exec::budget(&v_sig),
+            ),
+            TransactionInput::new_with_compute_budget(token.0, vec![], 0, t_budget),
+        ];
+        let mut outputs = vec![TransactionOutput::new(
+            pay + token.1.amount - fee,
+            me.clone(),
+        )];
+        if left > 0 {
+            let mut o = TransactionOutput::new(
+                amount - pay,
+                vault_spk(&vault.token_id, left, t, redeem_len()),
+            );
+            o.covenant = Some(CovenantBinding::new(0, vid));
+            outputs.push(o);
+        } else {
+            outputs.push(TransactionOutput::new(amount - pay, t.miner_spk.clone()));
+        }
+        // Lock time = the term end: the transaction is valid only once the term is over.
+        let tx = Transaction::new(
+            TX_VERSION_TOCCATA,
+            inputs,
+            outputs,
+            d as u64,
+            SUBNETWORK_ID_NATIVE,
+            0,
+            vec![],
+        );
+        let entries = vec![vault.utxo.1.clone(), token.1.clone()];
+        let mut mtx = MutableTransaction::with_entries(tx, entries.clone());
+        let reused = SigHashReusedValuesUnsync::new();
+        let h = calc_schnorr_signature_hash(&mtx.as_verifiable(), 1, SIG_HASH_ALL, &reused);
+        let mut sg = secp
+            .sign_schnorr_no_aux_rand(&Message::from_digest(h.as_bytes()), k)
+            .serialize()
+            .to_vec();
+        sg.push(SIG_HASH_ALL.to_u8());
+        mtx.tx.inputs[1].signature_script =
+            pay_to_script_hash_signature_script(t_redeem.clone(), burn_pushes(&sg, &me_key))
+                .unwrap();
+        mtx.tx.finalize();
+        Ok((mtx.tx, entries))
+    })?;
+    Ok((tx, entries, pay))
+}
+
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
@@ -685,7 +801,9 @@ mod lifecycle_tests {
         );
 
         // 2. Mint 100 M-watt at $0.045/kWh, KAS $0.025: vault 270 KAS (1.5x of 180), token to me.
-        let plan = plan_vault(&me, &oracles, [9; 32], 1_000, 0.045, 0.025, 100.0, 1.232);
+        let plan = plan_vault(
+            &me, &oracles, [9; 32], 1_000, 0.045, 0.025, 100.0, 1.232, TERM_DAA,
+        );
         assert_eq!(plan.vault_kas, 270 * KAS);
         let (t2, e2, tid) = build_vault_mint(&me, &[coin(2, 400)], &plan).unwrap();
         assert_eq!(verify(&t2, &e2), Ok(()));
@@ -715,5 +833,66 @@ mod lifecycle_tests {
         assert_eq!(verify(&t3, &e3), Ok(()));
         let gained = t3.outputs.last().unwrap().value - FEEBOX_START;
         assert_eq!(gained as i64, plan.token_terms.fee_per_transfer / 10);
+
+        // 4. Term ends, KAS fell to $0.0221. I redeem my 70 M-watt; the vault stays for Bob's 30.
+        let oracle_keys: Vec<Keypair> = (1..=5).map(|i| key(40 + i)).collect();
+        let vid = t2.outputs[0].covenant.unwrap().covenant_id;
+        let vault = VaultState {
+            utxo: (
+                TransactionOutpoint::new(t2.id(), 0),
+                UtxoEntry::new(
+                    plan.vault_kas,
+                    t2.outputs[0].script_public_key.clone(),
+                    7,
+                    false,
+                    Some(vid),
+                ),
+            ),
+            token_id: tid,
+            outstanding: plan.units,
+            terms: plan.terms.clone(),
+        };
+        let my_change = (
+            TransactionOutpoint::new(t3.id(), 1),
+            UtxoEntry::new(
+                t3.outputs[1].value,
+                t3.outputs[1].script_public_key.clone(),
+                8,
+                false,
+                Some(Hash::from_bytes(tid)),
+            ),
+        );
+        let p = (1e8 / 0.0221f64).round() as i64;
+        let (t4, e4, pay) = build_redeem(
+            &me,
+            &vault,
+            &my_change,
+            70_000,
+            &plan.token_terms,
+            &oracle_keys,
+            &[0, 2, 4],
+            p,
+        )
+        .unwrap();
+        assert_eq!(verify(&t4, &e4), Ok(()));
+        // 70 M-watt of $0.045 kWh = $3.15 = about 142.5 KAS at $0.0221.
+        assert!(
+            pay > 142 * KAS && pay < 143 * KAS,
+            "pay {}",
+            pay as f64 / 1e8
+        );
+        // Two oracles are not enough.
+        let (t5, e5, _) = build_redeem(
+            &me,
+            &vault,
+            &my_change,
+            70_000,
+            &plan.token_terms,
+            &oracle_keys,
+            &[0, 1],
+            p,
+        )
+        .unwrap();
+        assert!(verify(&t5, &e5).is_err());
     }
 }
