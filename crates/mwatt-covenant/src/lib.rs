@@ -25,6 +25,7 @@
 //! **Network fee:** taken from the miner remainder (up to `FEE_MAX`). When the vault is below 100%
 //! the submitter adds another input to pay the fee.
 
+pub mod multi;
 pub mod token;
 
 use kaspa_consensus_core::tx::ScriptPublicKey;

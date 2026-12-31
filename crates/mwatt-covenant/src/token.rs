@@ -16,7 +16,7 @@
 //! transaction:
 //!
 //! * up to 3 M-watt inputs may be **merged**; each is authorized by its own owner;
-//! * exactly `n` (1 or 2) M-watt outputs, each a token UTXO whose script is rebuilt on chain from
+//! * exactly `n` (1 or 2) M-watt outputs, or `n = 0` to **burn** (redeem against a vault), each a token UTXO whose script is rebuilt on chain from
 //!   this same BODY, with the same covenant id, authorized by the first M-watt input;
 //! * every amount > 0, and **units are conserved**: sum of input units == sum of output units.
 //!
@@ -111,6 +111,20 @@ fn body_with_len(body_len: i64) -> Result<Vec<u8>, ScriptBuilderError> {
     }
     // Stack: sig oB uB kB oA uA kA n ID B total
     //   depths: total0 B1 ID2 n3 kA4 uA5 oA6 kB7 uB8 oB9 sig10
+    // ---- Burn (n == 0): no M-watt outputs at all. Harmless by itself (only owners can burn their
+    //      own units); a vault pays out only for units burned in the same transaction. ----
+    b.add_i64(3)?
+        .add_op(OpPick)?
+        .add_i64(0)?
+        .add_op(OpNumEqual)?;
+    b.add_op(OpIf)?;
+    b.add_i64(2)?
+        .add_op(OpPick)?
+        .add_op(OpCovOutputCount)?
+        .add_i64(0)?
+        .add_op(OpNumEqualVerify)?;
+    b.add_op(OpDrop)?;
+    b.add_op(OpElse)?;
     // ---- D. outputs ----
     b.add_i64(2)?
         .add_op(OpPick)?
@@ -139,6 +153,7 @@ fn body_with_len(body_len: i64) -> Result<Vec<u8>, ScriptBuilderError> {
     b.add_op(OpEndIf)?;
     // ---- E. conservation ----
     b.add_op(OpNumEqualVerify)?;
+    b.add_op(OpEndIf)?;
     // Clean up: sig oB uB kB oA uA kA n ID B
     for _ in 0..5 {
         b.add_op(Op2Drop)?;
@@ -240,6 +255,31 @@ pub fn token_spk(owner: &[u8; 32], units: i64, kind: i64) -> ScriptPublicKey {
 
 /// One token output: (owner, units, kind).
 pub type TokenOut<'a> = (&'a [u8; 32], i64, i64);
+
+/// Signature-script pushes for a burn (redeeming units against a vault).
+pub fn burn_pushes(sig: &[u8], any_owner: &[u8; 32]) -> Vec<u8> {
+    let mut s = ScriptBuilder::new();
+    s.add_data(sig).unwrap();
+    s.add_data(any_owner)
+        .unwrap()
+        .add_i64(0)
+        .unwrap()
+        .add_i64(KIND_KEY)
+        .unwrap();
+    s.add_data(any_owner)
+        .unwrap()
+        .add_i64(0)
+        .unwrap()
+        .add_i64(KIND_KEY)
+        .unwrap();
+    s.add_i64(0).unwrap();
+    s.drain()
+}
+
+/// Length of every token redeem script.
+pub fn redeem_len() -> usize {
+    HEADER_LEN + body().len()
+}
 
 /// Signature-script pushes for a transfer (before the redeem script is appended).
 pub fn transfer_pushes(sig: &[u8], a: TokenOut, b: Option<TokenOut>) -> Vec<u8> {

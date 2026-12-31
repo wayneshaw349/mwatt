@@ -143,7 +143,19 @@ the M-watt covenant id (KIP-20).
   same covenant id, and the first M-watt input as authorizer.
 - Every amount > 0; total input units == total output units.
 
-Minting (genesis, at vault mint) and burning (at settlement) arrive with the multi-holder vault.
+- `n = 0` burns: no M-watt outputs at all (used to redeem against a vault).
+
+## 11c. Multi-holder vault v1 (`mwatt-covenant::multi`)
+
+Vault: P2SH of `<T: token covenant id> <outstanding units, 8 bytes> REST`, carrying its own
+covenant id. Redemption (any holder, any order, alone or batched): vault is input 0; every `T`
+input is burned (no `T` outputs); `B` = burned units read from the tokens' scripts; oracle price
+signed for exactly `ENDS_AT`; output 0 >= `min(owed(B), vault x B / outstanding)`; if units remain,
+output 1 = the vault rebuilt with `outstanding - B`, same covenant id, >= `vault - paid - FEE_MAX`;
+otherwise output 1 pays the miner the remainder. Units are thousandths of an M-watt.
+
+Not yet: early close for multi-holder vaults, on-chain-enforced minting (wallets check at mint
+that `T` and `outstanding` match the tokens created), and a miner sweep for units never redeemed.
 
 ## 12. kWh price proof (v0, `mwatt-zk`)
 
