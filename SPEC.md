@@ -130,6 +130,14 @@ A P2SH output per term. The settlement transaction's signature script pushes `P 
 Anyone may submit. Later versions: M-watt units as a covenant-ID token (KIP-20) with many holders
 per vault, and a Groth16 proof (KIP-16) instead of oracle signatures.
 
+## 11b. M-watt token (`mwatt-covenant::token`)
+
+Each token UTXO: P2SH of `<owner x-only pubkey> <units, 8 bytes> BODY`, carrying the M-watt
+covenant id (KIP-20). A transfer, signed by the owner, must: have exactly one M-watt input and
+exactly `n` (1 or 2) M-watt outputs; give each output a script rebuilt on chain from the same BODY,
+the same covenant id and this input as its authorizer; keep every amount positive; and conserve
+units. Minting (genesis, at vault mint) and burning (at settlement) arrive with the multi-holder vault.
+
 ## 12. kWh price proof (v0, `mwatt-zk`)
 
 Groth16 over BN254, verified on Kaspa with `OP_ZKPRECOMPILE` tag `0x20`. Public inputs, in order:
