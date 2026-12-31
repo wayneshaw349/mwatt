@@ -57,8 +57,8 @@ fn swap(
     n_override: Option<i64>,
 ) -> Result<(), String> {
     let tlen = redeem_len();
-    let pool_redeem = pool_script(&T_ID, tlen);
-    let pspk = pool_spk(&T_ID, tlen);
+    let pool_redeem = pool_script(&T_ID, tlen, 1_000_000);
+    let pspk = pool_spk(&T_ID, tlen, 1_000_000);
     let t = trader();
     let (x_new, y_new, trader_token_in, out1) = match trade {
         Trade::Buy { dx, dy } => {
@@ -147,7 +147,8 @@ fn swap(
             )
         })
         .collect();
-    inputs[0].signature_script = pay_to_script_hash_signature_script(pool_redeem, vec![]).unwrap();
+    inputs[0].signature_script =
+        pay_to_script_hash_signature_script(pool_redeem, swap_pushes()).unwrap();
     inputs[1].signature_script =
         pay_to_script_hash_signature_script(token_redeem(&P_ID, y, KIND_COVENANT), pushes(&[]))
             .unwrap();

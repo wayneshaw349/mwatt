@@ -20,8 +20,17 @@
 //!   otherwise M-watt must come in and `x' * (y + 0.997 dy) >= x * y`.
 //!
 //! KAS amounts are scaled by `SCALE` (10,000 sompi) inside the product so it fits in 64 bits;
-//! this supports pools up to roughly 90,000 KAS against 1,000,000 M-watt. Adding and removing
-//! liquidity (pool shares) comes in v2.
+//! this supports pools up to roughly 90,000 KAS against 1,000,000 M-watt.
+//!
+//! **Liquidity (v2).** The pool script starts with a header `<outstanding shares>` and rebuilds
+//! itself with the new count on every spend. Providers hold **receipts**: UTXOs carrying the
+//! pool's own covenant id, so only the pool can create them. Three paths (pushed first):
+//! * `0` swap - as above; share count unchanged; no receipt may be created or spent.
+//! * `1` add - KAS and M-watt both rise; the provider is minted `m` shares in a receipt at
+//!   output 1, with `m <= O * dx / x` and `m <= O * dy / y` (rounded in the pool's favour).
+//! * `2` remove - the receipt is input 2 (its owner signs); the provider may take at most
+//!   `b / O` of each reserve for its `b` shares. A pool keeps at least 1 sompi and 1 unit.
+//! The first provider's receipt and starting `O` are set when the pool is created.
 
 use kaspa_consensus_core::tx::ScriptPublicKey;
 use kaspa_txscript::opcodes::codes::*;
@@ -33,29 +42,77 @@ use crate::token::{CLAIM_KIND_A, CLAIM_N, CLAIM_OWNER_A, CLAIM_UNITS_A};
 pub const FEE_KEEP_PER_1000: i64 = 997; // 0.3% fee
 pub const SCALE: i64 = 10_000;
 
-/// Pool redeem script for M-watt token covenant id `t` (token redeem scripts are `token_len` bytes).
-pub fn pool_script(t: &[u8; 32], token_len: usize) -> Vec<u8> {
-    let l = token_len as i64;
+/// Receipt (liquidity position) body. Redeem script: `<0x08 shares8> <0x20 owner32> RECEIPT_BODY`.
+/// Spendable only by its owner, and only as a non-first input of a transaction whose input 0
+/// carries the same covenant id, i.e. the pool (which then runs its remove path).
+pub fn receipt_body() -> Vec<u8> {
     let mut b = ScriptBuilder::new();
-    (|| -> Result<(), kaspa_txscript::script_builder::ScriptBuilderError> {
+    // Entry: sig shares owner
+    b.add_op(OpNip).unwrap().add_op(OpCheckSigVerify).unwrap();
+    b.add_op(OpTxInputIndex)
+        .unwrap()
+        .add_i64(0)
+        .unwrap()
+        .add_op(OpGreaterThan)
+        .unwrap()
+        .add_op(OpVerify)
+        .unwrap();
+    b.add_i64(0).unwrap().add_op(OpInputCovenantId).unwrap();
+    b.add_op(OpTxInputIndex)
+        .unwrap()
+        .add_op(OpInputCovenantId)
+        .unwrap()
+        .add_op(OpEqual)
+        .unwrap();
+    b.drain()
+}
+
+pub fn receipt_redeem(shares: i64, owner: &[u8; 32]) -> Vec<u8> {
+    let mut r = vec![0x08];
+    r.extend(shares.to_le_bytes());
+    r.push(0x20);
+    r.extend(owner);
+    r.extend(receipt_body());
+    r
+}
+
+pub fn receipt_spk(shares: i64, owner: &[u8; 32]) -> ScriptPublicKey {
+    pay_to_script_hash_script(&receipt_redeem(shares, owner))
+}
+
+pub fn receipt_len() -> usize {
+    9 + 33 + receipt_body().len()
+}
+
+pub const PATH_SWAP: i64 = 0;
+pub const PATH_ADD: i64 = 1;
+pub const PATH_REMOVE: i64 = 2;
+
+type R = Result<(), kaspa_txscript::script_builder::ScriptBuilderError>;
+
+/// spk bytes of P2SH(top-of-stack script):  00 00 | aa 20 blake2b(script) 87
+fn wrap_p2sh(b: &mut ScriptBuilder) -> R {
+    b.add_op(OpBlake2b)?;
+    b.add_data(&[0x00, 0x00, OpBlake2b, 0x20])?
+        .add_op(OpSwap)?
+        .add_op(OpCat)?;
+    b.add_data(&[OpEqual])?.add_op(OpCat)?;
+    Ok(())
+}
+
+fn pool_rest(t: &[u8; 32], token_len: usize, own_len: i64) -> Vec<u8> {
+    let l = token_len as i64;
+    let rl = receipt_len() as i64;
+    let mut b = ScriptBuilder::new();
+    (|| -> R {
+        // Entry: [m owner] path O   (m owner only on the add path; O pushed by our own header)
         b.add_op(OpTxInputIndex)?
             .add_i64(0)?
             .add_op(OpNumEqualVerify)?;
-        // The pool continues as output 2: same script, same covenant id, authorized by input 0.
-        b.add_i64(2)?
-            .add_op(OpTxOutputSpk)?
-            .add_i64(0)?
-            .add_op(OpTxInputSpk)?
-            .add_op(OpEqualVerify)?;
-        b.add_i64(2)?
-            .add_op(OpOutputCovenantId)?
-            .add_i64(0)?
-            .add_op(OpInputCovenantId)?
-            .add_op(OpEqualVerify)?;
-        b.add_i64(2)?
-            .add_op(OpOutputAuthorizingInput)?
-            .add_i64(0)?
-            .add_op(OpNumEqualVerify)?;
+        let own = |b: &mut ScriptBuilder| -> R {
+            b.add_i64(0)?.add_op(OpInputCovenantId)?;
+            Ok(())
+        };
         // Input 1 is M-watt...
         b.add_i64(1)?
             .add_op(OpInputCovenantId)?
@@ -127,12 +184,11 @@ pub fn pool_script(t: &[u8; 32], token_len: usize) -> Vec<u8> {
             .add_i64(CLAIM_UNITS_A.1)?
             .add_op(OpTxInputScriptSigSubstr)?
             .add_op(OpBin2Num)?;
-        // x, x'
         b.add_i64(0)?
             .add_op(OpTxInputAmount)?
             .add_i64(2)?
             .add_op(OpTxOutputAmount)?;
-        // Stack: y y' x x'.  Nothing may be drained to zero.
+        // Stack: path O y y' x x'.  Nothing may be drained to zero.
         b.add_op(OpDup)?
             .add_i64(0)?
             .add_op(OpGreaterThan)?
@@ -142,6 +198,22 @@ pub fn pool_script(t: &[u8; 32], token_len: usize) -> Vec<u8> {
             .add_i64(0)?
             .add_op(OpGreaterThan)?
             .add_op(OpVerify)?;
+        let counts = |b: &mut ScriptBuilder, ins: i64, outs: i64| -> R {
+            own(b)?;
+            b.add_op(OpCovInputCount)?
+                .add_i64(ins)?
+                .add_op(OpNumEqualVerify)?;
+            own(b)?;
+            b.add_op(OpCovOutputCount)?
+                .add_i64(outs)?
+                .add_op(OpNumEqualVerify)?;
+            Ok(())
+        };
+        b.add_i64(5)?.add_op(OpPick)?;
+        b.add_op(OpDup)?.add_i64(PATH_SWAP)?.add_op(OpNumEqual)?;
+        b.add_op(OpIf)?;
+        // ===== SWAP: constant product with 0.3% fee; shares unchanged =====
+        b.add_op(OpDrop)?;
         // Right side R = (x / S) * y is the same in both branches; left side L depends on direction.
         b.add_op(Op2Dup)?.add_op(OpLessThan)?;
         b.add_op(OpIf)?;
@@ -192,15 +264,256 @@ pub fn pool_script(t: &[u8; 32], token_len: usize) -> Vec<u8> {
             .add_op(OpPick)?
             .add_op(OpMul)?;
         b.add_op(OpGreaterThanOrEqual)?.add_op(OpVerify)?;
-        b.add_op(Op2Drop)?.add_op(Op2Drop)?.add_op(OpTrue)?;
+        counts(&mut b, 1, 1)?;
+        b.add_i64(4)?.add_op(OpPick)?; // O' = O
+        b.add_op(OpElse)?;
+        b.add_op(OpDup)?.add_i64(PATH_ADD)?.add_op(OpNumEqual)?;
+        b.add_op(OpIf)?;
+        // ===== ADD: m owner path O y y' x x'   (x'0 x1 y'2 y3 O4 path5 owner6 m7) =====
+        b.add_op(OpDrop)?;
+        b.add_op(Op2Dup)?.add_op(OpLessThan)?.add_op(OpVerify)?; // x < x'
+        b.add_i64(3)?
+            .add_op(OpPick)?
+            .add_i64(3)?
+            .add_op(OpPick)?
+            .add_op(OpLessThan)?
+            .add_op(OpVerify)?; // y < y'
+        b.add_i64(7)?
+            .add_op(OpPick)?
+            .add_i64(0)?
+            .add_op(OpGreaterThan)?
+            .add_op(OpVerify)?; // m > 0
+        b.add_i64(6)?
+            .add_op(OpPick)?
+            .add_op(OpSize)?
+            .add_i64(32)?
+            .add_op(OpNumEqualVerify)?
+            .add_op(OpDrop)?;
+        //   m * (x/S) <= O * ((x'-x)/S)
+        b.add_i64(7)?
+            .add_op(OpPick)?
+            .add_i64(2)?
+            .add_op(OpPick)?
+            .add_i64(SCALE)?
+            .add_op(OpDiv)?
+            .add_op(OpMul)?;
+        b.add_i64(5)?
+            .add_op(OpPick)?
+            .add_i64(2)?
+            .add_op(OpPick)?
+            .add_i64(4)?
+            .add_op(OpPick)?
+            .add_op(OpSub)?;
+        b.add_i64(SCALE)?
+            .add_op(OpDiv)?
+            .add_op(OpMul)?
+            .add_op(OpLessThanOrEqual)?
+            .add_op(OpVerify)?;
+        //   m * y <= O * (y'-y)
+        b.add_i64(7)?
+            .add_op(OpPick)?
+            .add_i64(4)?
+            .add_op(OpPick)?
+            .add_op(OpMul)?;
+        b.add_i64(5)?
+            .add_op(OpPick)?
+            .add_i64(4)?
+            .add_op(OpPick)?
+            .add_i64(6)?
+            .add_op(OpPick)?
+            .add_op(OpSub)?;
+        b.add_op(OpMul)?
+            .add_op(OpLessThanOrEqual)?
+            .add_op(OpVerify)?;
+        counts(&mut b, 1, 2)?;
+        //   output 1 is the provider's receipt for m shares
+        b.add_data(&[0x08])?
+            .add_i64(8)?
+            .add_op(OpPick)?
+            .add_i64(8)?
+            .add_op(OpNum2Bin)?
+            .add_op(OpCat)?;
+        b.add_data(&[0x20])?
+            .add_op(OpCat)?
+            .add_i64(7)?
+            .add_op(OpPick)?
+            .add_op(OpCat)?;
+        b.add_data(&receipt_body())?.add_op(OpCat)?;
+        wrap_p2sh(&mut b)?;
+        b.add_i64(1)?.add_op(OpTxOutputSpk)?.add_op(OpEqualVerify)?;
+        b.add_i64(1)?.add_op(OpOutputCovenantId)?;
+        own(&mut b)?;
+        b.add_op(OpEqualVerify)?;
+        b.add_i64(1)?
+            .add_op(OpOutputAuthorizingInput)?
+            .add_i64(0)?
+            .add_op(OpNumEqualVerify)?;
+        b.add_i64(4)?
+            .add_op(OpPick)?
+            .add_i64(8)?
+            .add_op(OpPick)?
+            .add_op(OpAdd)?; // O' = O + m
+        b.add_op(OpElse)?;
+        // ===== REMOVE: path O y y' x x'; the receipt is input 2 =====
+        b.add_i64(PATH_REMOVE)?.add_op(OpNumEqualVerify)?;
+        b.add_i64(2)?.add_op(OpInputCovenantId)?;
+        own(&mut b)?;
+        b.add_op(OpEqualVerify)?;
+        counts(&mut b, 2, 1)?;
+        //   b = the receipt's shares (its redeem script is the tail of its signature script)
+        b.add_i64(2)?
+            .add_op(OpTxInputScriptSigLen)?
+            .add_i64(rl)?
+            .add_op(OpSub)?;
+        b.add_i64(2)?
+            .add_op(OpOver)?
+            .add_i64(1)?
+            .add_op(OpAdd)?
+            .add_i64(2)?
+            .add_op(OpPick)?
+            .add_i64(9)?
+            .add_op(OpAdd)?;
+        b.add_op(OpTxInputScriptSigSubstr)?
+            .add_op(OpBin2Num)?
+            .add_op(OpNip)?;
+        //   Stack: ... O y y' x x' b   (b0 x'1 x2 y'3 y4 O5).  O >= b
+        b.add_i64(5)?
+            .add_op(OpPick)?
+            .add_i64(1)?
+            .add_op(OpPick)?
+            .add_op(OpGreaterThanOrEqual)?
+            .add_op(OpVerify)?;
+        //   ceil((x - x')/S) * O <= b * (x/S)
+        b.add_i64(2)?
+            .add_op(OpPick)?
+            .add_i64(2)?
+            .add_op(OpPick)?
+            .add_op(OpSub)?;
+        b.add_i64(SCALE - 1)?
+            .add_op(OpAdd)?
+            .add_i64(SCALE)?
+            .add_op(OpDiv)?;
+        b.add_i64(6)?.add_op(OpPick)?.add_op(OpMul)?;
+        b.add_i64(1)?
+            .add_op(OpPick)?
+            .add_i64(4)?
+            .add_op(OpPick)?
+            .add_i64(SCALE)?
+            .add_op(OpDiv)?
+            .add_op(OpMul)?;
+        b.add_op(OpLessThanOrEqual)?.add_op(OpVerify)?;
+        //   (y - y') * O <= b * y
+        b.add_i64(4)?
+            .add_op(OpPick)?
+            .add_i64(4)?
+            .add_op(OpPick)?
+            .add_op(OpSub)?;
+        b.add_i64(6)?.add_op(OpPick)?.add_op(OpMul)?;
+        b.add_i64(1)?
+            .add_op(OpPick)?
+            .add_i64(6)?
+            .add_op(OpPick)?
+            .add_op(OpMul)?;
+        b.add_op(OpLessThanOrEqual)?.add_op(OpVerify)?;
+        b.add_i64(5)?
+            .add_op(OpPick)?
+            .add_op(OpSwap)?
+            .add_op(OpSub)?; // O' = O - b
+        b.add_op(OpEndIf)?;
+        b.add_op(OpEndIf)?;
+        // ===== The pool continues as output 2: our script with header O' =====
+        b.add_data(&[0x08])?
+            .add_op(OpSwap)?
+            .add_i64(8)?
+            .add_op(OpNum2Bin)?
+            .add_op(OpCat)?;
+        b.add_i64(0)?
+            .add_i64(0)?
+            .add_op(OpTxInputScriptSigLen)?
+            .add_op(OpDup)?;
+        b.add_i64(own_len - 9)?
+            .add_op(OpSub)?
+            .add_op(OpSwap)?
+            .add_op(OpTxInputScriptSigSubstr)?
+            .add_op(OpCat)?;
+        wrap_p2sh(&mut b)?;
+        b.add_i64(2)?.add_op(OpTxOutputSpk)?.add_op(OpEqualVerify)?;
+        b.add_i64(2)?.add_op(OpOutputCovenantId)?;
+        own(&mut b)?;
+        b.add_op(OpEqualVerify)?;
+        b.add_i64(2)?
+            .add_op(OpOutputAuthorizingInput)?
+            .add_i64(0)?
+            .add_op(OpNumEqualVerify)?;
+        // Clean up: [m owner] path O y y' x x'
+        b.add_op(Op2Drop)?.add_op(Op2Drop)?.add_op(OpDrop)?;
+        b.add_i64(PATH_ADD)?
+            .add_op(OpNumEqual)?
+            .add_op(OpIf)?
+            .add_op(Op2Drop)?
+            .add_op(OpEndIf)?;
+        b.add_op(OpTrue)?;
         Ok(())
     })()
     .expect("pool script builds");
     b.drain()
 }
 
-pub fn pool_spk(t: &[u8; 32], token_len: usize) -> ScriptPublicKey {
-    pay_to_script_hash_script(&pool_script(t, token_len))
+/// Pool redeem script for M-watt token covenant id `t` (token redeem scripts are `token_len`
+/// bytes) with `outstanding` liquidity shares: `<0x08 outstanding8> REST`.
+pub fn pool_script(t: &[u8; 32], token_len: usize, outstanding: i64) -> Vec<u8> {
+    let mut len = 9 + pool_rest(t, token_len, 0).len() as i64;
+    loop {
+        let rest = pool_rest(t, token_len, len);
+        let n = 9 + rest.len() as i64;
+        if n == len {
+            let mut r = vec![0x08];
+            r.extend(outstanding.to_le_bytes());
+            r.extend(rest);
+            return r;
+        }
+        len = n;
+    }
+}
+
+pub fn pool_spk(t: &[u8; 32], token_len: usize, outstanding: i64) -> ScriptPublicKey {
+    pay_to_script_hash_script(&pool_script(t, token_len, outstanding))
+}
+
+/// Pool signature-script pushes for each path (the redeem script is appended after these).
+pub fn swap_pushes() -> Vec<u8> {
+    let mut b = ScriptBuilder::new();
+    b.add_i64(PATH_SWAP).unwrap();
+    b.drain()
+}
+pub fn add_pushes(m: i64, owner: &[u8; 32]) -> Vec<u8> {
+    let mut b = ScriptBuilder::new();
+    b.add_i64(m)
+        .unwrap()
+        .add_data(owner)
+        .unwrap()
+        .add_i64(PATH_ADD)
+        .unwrap();
+    b.drain()
+}
+pub fn remove_pushes() -> Vec<u8> {
+    let mut b = ScriptBuilder::new();
+    b.add_i64(PATH_REMOVE).unwrap();
+    b.drain()
+}
+
+/// Most shares the script mints for adding `dx` sompi and `dy` M-watt to a pool (x, y, O).
+pub fn shares_for_add(x: i64, y: i64, o: i64, dx: i64, dy: i64) -> i64 {
+    let a = o * (dx / SCALE) / (x / SCALE);
+    let b = o * dy / y;
+    a.min(b)
+}
+
+/// Most (KAS, M-watt) the script releases for burning `b` of `o` shares.
+pub fn withdraw_for(x: i64, y: i64, o: i64, b: i64) -> (i64, i64) {
+    // ceil(dx/S) * o <= b * (x/S)  and  dy * o <= b * y
+    let dxs = b * (x / SCALE) / o;
+    (dxs * SCALE, b * y / o)
 }
 
 /// Largest M-watt out for `dx` sompi in, as the script will accept it.

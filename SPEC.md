@@ -173,7 +173,20 @@ M-watt (`y'`), 1 trader's M-watt or KAS, 2 pool again (`x'`). The pool script re
 has the same script and covenant id; input 1 is M-watt owned by `P`; its claim for output 0 is
 owned by `P`, kind 2, `n >= 1`; and constant product with a 0.3% fee: KAS in ->
 `(x + 0.997 dx) y' >= x y`, else M-watt in -> `x' (y + 0.997 dy) >= x y` (KAS scaled by 10,000
-sompi to fit 64 bits; pools up to about 90,000 KAS). Liquidity shares come in v2.
+sompi to fit 64 bits; pools up to about 90,000 KAS).
+
+**Liquidity (v2).** The pool redeem script is `<outstanding shares O> REST`; every spend rebuilds
+output 2 with the new `O'` and requires the same covenant id. Liquidity positions are **receipts**
+(`<shares> <owner key> RECEIPT_BODY`) carrying covenant id `P`, so only the pool can create them;
+a receipt is spendable only by its owner, as a non-first input next to the pool. Paths (pushed
+first in the pool's signature script):
+- `0` swap: `O' = O`; exactly one `P` input and one `P` output (no receipts touched).
+- `1` add (`m`, owner): `x' > x`, `y' > y`, `m > 0`, `m (x/S) <= O ((x'-x)/S)`, `m y <= O (y'-y)`;
+  receipt for `m` shares to that owner at output 1; `O' = O + m`.
+- `2` remove: the receipt (`b` shares) is input 2; `b <= O`; `ceil((x-x')/S) O <= b (x/S)`;
+  `(y-y') O <= b y`; `O' = O - b`. Swap fees stay in the reserves, so each share's claim grows.
+The first provider's receipt and the starting `O` are set when the pool is created (check them
+before using a pool).
 
 ## 12. kWh price proof (v0, `mwatt-zk`) - research demo, do not deploy
 
@@ -203,4 +216,5 @@ and CAISO sites. Until then: the covenants accept a threshold of independent ora
 - **Data terms:** PJM's Data Miner terms forbid redistribution without PJM membership, so PJM is not
   used. Confirm the current terms of NYISO, ERCOT and CAISO before any launch.
 - Covenants (KIP-17), proof verification (KIP-16) and covenant IDs (KIP-20) are live since the Toccata hard fork (June 2026). The vault covenant is in `mwatt-covenant`; zkTLS grid-price proofs and mining proofs wait for a sound proof verifier: BN254 (Groth16) was declared insecure in December 2026 and `OP_ZKPRECOMPILE` is deprecated for new scripts.
+- Pool receipts are not transferable yet (withdraw and re-add instead).
 - The command-line tool will be added once testnet covenant support allows real transactions.
