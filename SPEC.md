@@ -342,7 +342,7 @@ term that already ended). Both come from one shared price UTXO, so the design re
 | 110% early close | Node signatures for round r showing backing <= 110% move the vault to *closing*. For a challenge window (about 10 minutes, CLTV) anyone may cancel it with 48-of-64 signatures for a newer round above 110%; otherwise it pays out at round r's price, holders first. | none |
 | End (18 or 24 h) | At least 48 of the round's 64 node signatures for the round the term ends in; the covenant drops 12.5% each side and averages the rest. A price signed for an exact round is harmless to replay. | none |
 
-Nodes: registered in a registry covenant with a 50,000 KAS refundable stake (raised as volume
+Nodes: registered in a registry covenant with a 5,000 KAS refundable stake (lowered from 50,000 on 1 Jan 2027) (raised as volume
 grows), 64 per round (random committee when more join). Each node signs one price per round: its
 own 30-minute average over several exchanges, bound to the round number. Signatures are messages,
 not transactions. Outliers and no-shows are not paid for that round; nodes in the middle are paid from
@@ -379,7 +379,7 @@ the 100,000 limit. Cherry-picking: with quorum 48 the settler could pick the 48 
 that for needing more nodes online.
 
 Built: **node stake** (`mwatt-covenant::stake`, tests/stake.rs, 8 tests). No shared registry UTXO:
-the registry is every UTXO with the stake code, one per node, holding at least 50,000 KAS. The
+the registry is every UTXO with the stake code, one per node, holding at least 5,000 KAS. The
 node starts its own stake by sending to its stake address; nothing to twin. Exit: the node signs,
 the stake moves to an exiting state; withdraw only once that UTXO is 7 days old (CSV). **No
 slashing:** a stake is never taken or burned. A node that doesn't do the work, or lands outside the

@@ -1,4 +1,4 @@
-//! **Node stake**: each oracle node's own 50,000 KAS bond, in its own covenant UTXO.
+//! **Node stake**: each oracle node's own 5,000 KAS bond, in its own covenant UTXO.
 //!
 //! There is no shared registry UTXO: the "registry" is simply every UTXO on chain with this
 //! covenant's code, one per node, holding at least `MIN_STAKE`. Nobody starts it but the node
@@ -29,7 +29,7 @@ pub const PATH_WITHDRAW: i64 = 1;
 pub const STATE_ACTIVE: i64 = 0;
 pub const STATE_EXITING: i64 = 1;
 /// Smallest stake a committee seat accepts (checked by wallets and miner bots).
-pub const MIN_STAKE: u64 = 50_000 * 100_000_000;
+pub const MIN_STAKE: u64 = 5_000 * 100_000_000;
 /// Waiting time before an exiting node can withdraw: 7 days of DAA score at 10 per second.
 pub const EXIT_DELAY: i64 = 7 * 24 * 3600 * 10;
 /// Header: 0x20 KEY32 (33 bytes) + 0x08 STATE8 (9 bytes).
