@@ -429,6 +429,11 @@ async fn wallet_live(
     c: &KaspaRpcClient,
     o: &Opts,
 ) -> Vec<(mwatt_covenant::p2p::P2pVault, cov::Utxo)> {
+    // a folder from before the wallet list: start it from the active vault
+    if wallet_read().is_empty() && state_get("p2p_tx").is_some_and(|t| !t.is_empty()) {
+        let (v, u) = load_p2p();
+        wallet_upsert(&v, u.0.transaction_id, u.0.index, u.1.amount);
+    }
     let prefix = if o.net == 10 || o.net == 12 {
         Prefix::Testnet
     } else {

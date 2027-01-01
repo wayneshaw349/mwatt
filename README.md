@@ -176,3 +176,13 @@ mwatt-net book-take http://host:8170 2         # pick the cheapest listing with 
 
 The indexer only helps wallets find listings. It holds no KAS, saves nothing, and can't fake a
 listing: a listing counts only if its vault is on chain with exactly those terms.
+
+## Many vaults per wallet, and node fees
+
+```
+mwatt-net p2p-vaults          # every vault this folder holds or backs (live on chain), with one total
+mwatt-net p2p-use 2           # make vault 2 the active one for send / list / settle
+mwatt-net miner-bot --local   # looks after every vault the folder backs; watch = every vault it holds
+mwatt-net regbox-create       # the nodes' fee box (their 8%)
+mwatt-net regbox-pay          # anyone: pays all 64 registered nodes an equal share (10 KAS each minimum)
+```

@@ -478,6 +478,15 @@ side pays half. The holder's watcher waits 5 minutes for the miner's bot and the
 Smallest mint: $10 of kWh value (below that the fees are too large a share). Still cheaper than a
 USDT round trip for any vault above about $3.
 
+Node fees to the registry: the nodes' 8% now goes to a **registry fee box** (`regbox`), not the
+3-of-5 operator box. Anyone deposits (the mint does); anyone pays it out: outputs 0..63 pay each
+registry key an equal share of (box - 1 KAS kept - 0.1 KAS fee) / 64, which must be at least
+10 KAS (KIP-9 storage mass). No signature checks; payout fee measured at 0.075 KAS. An equal split
+is a simplification: a node that stops signing still gets paid until it leaves the registry.
+
+Wallet: a folder keeps every vault it holds or backs (`mwatt-vaults.txt`, pruned against the
+chain), shows one total, and the bots loop over all of them.
+
 Build list: (1) peer-to-peer mint flow (miner co-signs through the offer's miner path; bot and
 CLI), (2) stake registry, (3) settlement from 48-of-64 node signatures with the trimmed mean,
 (4) challenge-window early close, with early close, challenge and settlement limited to the
