@@ -321,8 +321,10 @@ needs, fee at 100 sompi/gram + 10%:
 | 128 | 10.2 KB | 42,216 | 0.046 KAS | 41,924 |
 | 250 | 19.8 KB | 80,288 | 0.088 KAS | 79,988 |
 
-The 100,000 mass limit caps one collector at roughly 300 nodes; more nodes means several
-collectors per round (combined afterwards) or a rotating committee.
+**Cap: 64 nodes per collector (`MAX_PER_ROUND`).** The 100,000 mass limit would allow about
+300, but 64 already gives about 0.02% accuracy (simulation) at about 0.025 KAS per submission.
+More nodes run as several collectors per round (combined afterwards) or a rotating committee
+of 64.
 
 Still to build: a registry with deposits (so "any node" can't mean any number of fake nodes),
 commit-reveal (so late submitters can't copy the middle), paying the nodes in the middle from the

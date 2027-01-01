@@ -225,7 +225,7 @@ fn need(units: u64) -> u16 {
 /// compute budget it needs, and print the costs (`MWATT_MASS=1` also prints transaction mass).
 #[test]
 fn round_sizes() {
-    for n in [8usize, 16, 32, 64, 128, 250] {
+    for n in [8usize, 16, 32, MAX_PER_ROUND] {
         let p = params(n);
         let prices: Vec<i64> = (0..n as i64)
             .map(|k| 45_000 + (k * 37 % 11) * 100)
@@ -254,4 +254,11 @@ fn round_sizes() {
             need(close)
         );
     }
+}
+
+#[test]
+#[should_panic(expected = "a collector takes")]
+fn a_collector_is_capped_at_64_nodes() {
+    let p = params(MAX_PER_ROUND + 1);
+    collector_redeem(&p, &Round::first(MAX_PER_ROUND + 1, 7, CLOSE));
 }

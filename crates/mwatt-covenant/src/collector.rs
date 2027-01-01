@@ -30,6 +30,10 @@ pub const PATH_SUBMIT: i64 = 0;
 pub const PATH_CLOSE: i64 = 1;
 /// A round can't close with fewer prices than this.
 pub const MIN_REPORTS: i64 = 3;
+/// Most nodes one collector (one round transaction) takes. Measured: 64 keeps accuracy within
+/// about 0.02% and each submission near 0.025 KAS; more nodes are run as several collectors or
+/// a rotating committee, never a bigger one.
+pub const MAX_PER_ROUND: usize = 64;
 /// Marks an unused list slot; larger than any real price, so it always sorts last.
 pub const EMPTY: i64 = i64::MAX;
 
@@ -439,6 +443,10 @@ fn header(p: &CollectorParams, r: &Round) -> Vec<u8> {
 }
 
 pub fn collector_redeem(p: &CollectorParams, r: &Round) -> Vec<u8> {
+    assert!(
+        (MIN_REPORTS as usize..=MAX_PER_ROUND).contains(&p.keys.len()),
+        "a collector takes {MIN_REPORTS} to {MAX_PER_ROUND} nodes"
+    );
     let h = header(p, r);
     let mut len = h.len() + body(p, 0).expect("collector builds").len();
     loop {
