@@ -373,8 +373,7 @@ Who may act (only the two parties; the covenant decides):
 Built: **settlement from node signatures** (`mwatt-covenant::p2p`, tests/p2p.rs, 12 tests). The vault
 holds the committee hash fixed at mint; the holder or the miner settles after CLTV(ends) with the
 64 keys and at least 48 signed prices sorted low to high; the covenant checks every signature,
-refuses a reused slot or an unsorted list, drops 12.5% each side, averages, and pays the holder
-first. Measured: 48 signatures = mass 66,860 (0.074 KAS), 64 = mass 83,981 (0.092 KAS), under
+refuses a reused slot or an unsorted list, takes the median, and pays the holder first. Measured: 48 signatures = mass 66,860 (0.074 KAS), 64 = mass 83,981 (0.092 KAS), under
 the 100,000 limit. Cherry-picking: with quorum 48 the settler could pick the 48 friendliest of
 64 honest prices and move the price about 0.07% (56: 0.04%, 64: 0); raising the quorum trades
 that for needing more nodes online.
@@ -394,6 +393,13 @@ Build list: (1) peer-to-peer mint flow (miner co-signs through the offer's miner
 CLI), (2) stake registry, (3) settlement from 48-of-64 node signatures with the trimmed mean,
 (4) challenge-window early close, with early close, challenge and settlement limited to the
 holder's or the miner's signature. Round collector (11i) is built.
+
+
+**Price math: the median (changed from a 12.5% trim).** The covenants take the middle price of the
+reports (or the average of the two middle ones). Simulated with 48 reports: honest accuracy about
+0.03% (a 12.5% trim: 0.025%), and it stays within about 0.35% with up to 23 of 48 nodes lying, where
+a 12.5% trim is already off by 1.2% at 10 liars. The design assumption is therefore "more than half
+the committee is honest", not "at most 12.5% liars".
 
 ## 12. kWh price proof (v0, `mwatt-zk`) - research demo, do not deploy
 

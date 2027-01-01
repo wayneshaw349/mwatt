@@ -140,16 +140,13 @@ fn any_node_submits_its_own_price() {
 }
 
 #[test]
-fn the_round_closes_to_the_trimmed_mean() {
+fn the_round_closes_to_the_median() {
     let p = params(8);
-    // One node far too high and one far too low: both are dropped (8 / 8 = 1 each side).
+    // One node far too high and one far too low: the median ignores both.
     let prices = [44_000, 45_000, 9_999_999, 44_500, 1, 45_500, 44_800, 45_200];
     let r = filled(&p, &prices);
     let next = after_close(&p, &r);
-    assert_eq!(
-        next.last_price,
-        (44_000 + 44_500 + 44_800 + 45_000 + 45_200 + 45_500) / 6
-    );
+    assert_eq!(next.last_price, (44_800 + 45_000) / 2); // the median
     assert_eq!(
         spend(&p, &r, close_pushes(), &next, CLOSE as u64, BIG).map(|_| ()),
         Ok(())

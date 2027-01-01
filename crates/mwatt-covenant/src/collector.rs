@@ -9,8 +9,9 @@
 //!   submitted yet this round; `p` is inserted at position `j`, which must keep the list sorted
 //!   (`list[j-1] <= p <= list[j]`). Output 0 is the collector with the price added.
 //! * **close** (`1`): once the transaction's lock time has reached the round's close DAA score
-//!   (CLTV, so never early) and at least `MIN_REPORTS` prices are in, the covenant drops the lowest
-//!   and highest eighth (12.5% each side, rounded down) and averages the rest. Output 0 is the
+//!   (CLTV, so never early) and at least `MIN_REPORTS` prices are in, the covenant takes the
+//!   **median** (the middle price, or the average of the two middle ones), which stays right while
+//!   more than half the nodes are honest. Output 0 is the
 //!   next round's collector, empty, carrying that average as the latest price `PLAST` for DAA
 //!   `DLAST` = this round's close.
 //!
@@ -275,7 +276,11 @@ fn body(p: &CollectorParams, own_len: usize) -> Result<Vec<u8>, ScriptBuilderErr
         .num(MIN_REPORTS)?
         .verify(OpGreaterThanOrEqual)?;
     // t = n / 8 dropped each side; hi = n - t; count = hi - t.
-    s.pick("n")?.num(8)?.op(OpDiv, 2, 1, "t")?;
+    s.pick("n")?
+        .num(1)?
+        .op(OpSub, 2, 1, "t")?
+        .num(2)?
+        .op(OpDiv, 2, 1, "t")?; // t = (n-1)/2: the median
     s.pick("n")?.pick("t")?.op(OpSub, 2, 1, "hi")?;
     s.pick("hi")?.pick("t")?.op(OpSub, 2, 1, "count")?;
     s.num(0)?;
@@ -477,10 +482,11 @@ pub fn report_message(round: i64, price: i64) -> [u8; 32] {
         .unwrap()
 }
 
-/// The trimmed mean the covenant computes: drop floor(n/8) from each end, average the rest.
-pub fn trimmed_mean(sorted: &[i64]) -> i64 {
+/// The median the covenant computes: the middle price, or the average of the two middle prices.
+/// It stays right as long as more than half the reports are honest.
+pub fn median(sorted: &[i64]) -> i64 {
     let n = sorted.len();
-    let t = n / 8;
+    let t = (n - 1) / 2;
     let mid = &sorted[t..n - t];
     mid.iter().sum::<i64>() / mid.len() as i64
 }
@@ -492,7 +498,7 @@ pub fn after_close(p: &CollectorParams, r: &Round) -> Round {
         close: r.close + p.interval,
         prices: vec![],
         submitted: vec![false; p.keys.len()],
-        last_price: trimmed_mean(&r.prices),
+        last_price: median(&r.prices),
         last_daa: r.close,
     }
 }

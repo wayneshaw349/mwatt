@@ -7,8 +7,8 @@
 //!   the price. Each node signs `blake2b(R8 || p8)` for the round `R = ENDS`. The settler passes the
 //!   committee's keys and at least `QUORUM` signed prices, sorted from lowest to highest, each with
 //!   its committee slot. The covenant checks every signature against the key in its slot, that no
-//!   slot is used twice and that the list is sorted, drops `floor(m/8)` prices from each end (12.5%
-//!   each side) and averages the rest. A price signed for the exact end round is harmless to replay.
+//!   slot is used twice and that the list is sorted, takes the **median** (the middle price, or the
+//!   average of the two middle ones): right as long as more than half the nodes are honest. A price signed for the exact end round is harmless to replay.
 //! * **Payout:** output 0 pays the holder at least `min(owed, vault)`, `owed = price x value`;
 //!   output 1 pays the miner the rest minus at most `fee_max` of network fee.
 //!
@@ -173,12 +173,16 @@ fn body() -> Result<Vec<u8>, ScriptBuilderError> {
         .op(OpEqualVerify, 2, 0, "")?;
     // Not before the term ends.
     s.pick("endsn")?.op(OpCheckLockTimeVerify, 1, 0, "")?;
-    // QUORUM <= m <= COMMITTEE; t = m/8 dropped each side.
+    // QUORUM <= m <= COMMITTEE; t prices dropped each side leaves the median.
     s.pick("m")?.num(QUORUM)?.verify(OpGreaterThanOrEqual)?;
     s.pick("m")?
         .num(COMMITTEE as i64)?
         .verify(OpLessThanOrEqual)?;
-    s.pick("m")?.num(8)?.op(OpDiv, 2, 1, "t")?;
+    s.pick("m")?
+        .num(1)?
+        .op(OpSub, 2, 1, "t")?
+        .num(2)?
+        .op(OpDiv, 2, 1, "t")?; // t = (m-1)/2: the median
     s.pick("m")?.pick("t")?.op(OpSub, 2, 1, "hi")?;
     s.data(&vec![0u8; COMMITTEE])?;
     s.name_top("flags");
@@ -339,14 +343,14 @@ pub fn p2pk_spk(key: &[u8; 32]) -> ScriptPublicKey {
 }
 
 /// Compute budget a settlement input declares: the signatures (see `exec::budget`) plus about
-/// 200,000 units for checking 64 slots, the sort order and the trimmed mean (measured).
+/// 200,000 units for checking 64 slots, the sort order and the median (measured).
 pub fn settle_budget(signature_script: &[u8]) -> u16 {
     crate::exec::budget(signature_script) + 20
 }
 
 /// The price the covenant computes from signed prices `sorted` (lowest first).
 pub fn settle_price(sorted: &[i64]) -> i64 {
-    crate::collector::trimmed_mean(sorted)
+    crate::collector::median(sorted)
 }
 
 /// Settlement pushes. `reports` = (slot, price, sig), sorted by price; `actor_sig` is the

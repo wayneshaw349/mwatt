@@ -1,4 +1,4 @@
-//! Peer-to-peer vault: settlement priced by the node committee's bell curve, holder or miner only.
+//! Peer-to-peer vault: settlement priced by the node committee median, holder or miner only.
 
 use kaspa_consensus_core::hashing::sighash::{
     calc_schnorr_signature_hash, SigHashReusedValuesUnsync,
@@ -178,7 +178,7 @@ fn run(c: &Case) -> Result<u64, String> {
 }
 
 #[test]
-fn holder_settles_at_the_committees_trimmed_mean() {
+fn holder_settles_at_the_committees_median() {
     assert!(run(&fair(48)).is_ok(), "{:?}", run(&fair(48)));
 }
 
@@ -253,7 +253,7 @@ fn payout_cannot_be_redirected() {
 }
 
 #[test]
-fn outliers_are_trimmed_away() {
+fn outliers_are_ignored_by_the_median() {
     // 48 prices: 6 wildly high and 6 wildly low are all dropped (48 / 8 = 6 each side).
     let base = 4_385_964_912;
     let mut r: Vec<(usize, i64)> = (0..48).map(|i| (i, base)).collect();
