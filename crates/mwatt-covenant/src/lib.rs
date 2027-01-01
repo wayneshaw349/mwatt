@@ -28,6 +28,7 @@
 //! the submitter adds another input to pay the fee.
 
 pub mod beacon;
+pub mod collector;
 pub mod exec;
 pub mod feebox;
 pub mod mint;

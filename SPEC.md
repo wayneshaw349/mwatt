@@ -293,6 +293,42 @@ first in the pool's signature script):
 The first provider's receipt and the starting `O` are set when the pool is created (check them
 before using a pool).
 
+## 11i. Round collector: the oracle as pure math (`mwatt-covenant::collector`)
+
+The oracle price is computed by the covenant from what registered nodes submit. Nodes never
+agree with each other and nobody chooses which prices count.
+
+- **One collector UTXO per round** holds the registered node keys, the round number `R`, its
+  close DAA score, a sorted list of the prices submitted so far and one flag per node.
+- **Submit:** node `i` signs `blake2b(R8 || p8)` and spends the collector, inserting `p` at a
+  position that keeps the list sorted. The covenant checks the signature against key `i`, that
+  node `i` hasn't submitted this round, and the sort order. One submission per node per round.
+- **Close:** allowed once the transaction's lock time reaches the round's close (CLTV, never
+  early) with at least 3 prices. The covenant drops `floor(n/8)` prices from each end (12.5%
+  each side) and averages the rest. The next round's collector, empty, carries that average as
+  the latest price `PLAST` for DAA `DLAST` = this close.
+- **Never split:** one collector in, one out, on every spend.
+- Late submissions (after the close time but before someone closes) still count; the round
+  ends when it is closed.
+
+Measured on rusty-kaspa's engine (tests/collector.rs), at the smallest compute budget each step
+needs, fee at 100 sompi/gram + 10%:
+
+| Nodes per collector | Redeem | Submit mass | Submit fee | Close mass |
+| --- | --- | --- | --- | --- |
+| 32 | 2.9 KB | 13,012 | 0.014 KAS | 12,724 |
+| 64 | 5.4 KB | 22,744 | 0.025 KAS | 22,452 |
+| 128 | 10.2 KB | 42,216 | 0.046 KAS | 41,924 |
+| 250 | 19.8 KB | 80,288 | 0.088 KAS | 79,988 |
+
+The 100,000 mass limit caps one collector at roughly 300 nodes; more nodes means several
+collectors per round (combined afterwards) or a rotating committee.
+
+Still to build: a registry with deposits (so "any node" can't mean any number of fake nodes),
+commit-reveal (so late submitters can't copy the middle), paying the nodes in the middle from the
+node fee box at close, reading `PLAST` from offers and vaults in place of the beacon, a launcher
+that checks the collector's genesis creates exactly one collector, and a stale switch.
+
 ## 12. kWh price proof (v0, `mwatt-zk`) - research demo, do not deploy
 
 On 6 December 2026 the Ethereum Foundation advised that BN254 should be treated as insecure, and
