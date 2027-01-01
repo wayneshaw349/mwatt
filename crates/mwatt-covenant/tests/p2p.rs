@@ -1061,3 +1061,184 @@ fn attack_close_cannot_rewrite_the_terms() {
     )
     .is_err());
 }
+
+// ---------------- fallbacks: late settle with a simple majority, and mutual agreement ----------------
+
+#[test]
+fn striking_nodes_cannot_freeze_a_vault_after_24_hours() {
+    let v = vault();
+    let r = reports(FALLBACK_QUORUM as usize, 4_385_964_912, ENDS); // only 33 of 64 sign
+    let price = settle_price(&r.iter().map(|x| x.1).collect::<Vec<_>>());
+    let late = (ENDS + FALLBACK_DELAY) as u64;
+    assert_eq!(
+        spend(
+            &v,
+            &r,
+            0,
+            &holder(),
+            WHO_HOLDER,
+            PATH_SETTLE_LATE,
+            payout_outs(&v, price),
+            late
+        )
+        .map(|_| ()),
+        Ok(())
+    );
+    // not before the 24 hours are up
+    assert!(spend(
+        &v,
+        &r,
+        0,
+        &holder(),
+        WHO_HOLDER,
+        PATH_SETTLE_LATE,
+        payout_outs(&v, price),
+        late - 1
+    )
+    .is_err());
+    // and 33 signatures are not enough for a normal settle
+    assert!(spend(
+        &v,
+        &r,
+        0,
+        &holder(),
+        WHO_HOLDER,
+        PATH_SETTLE,
+        payout_outs(&v, price),
+        late
+    )
+    .is_err());
+}
+
+#[test]
+fn late_settle_still_needs_a_majority() {
+    let v = vault();
+    let r = reports(FALLBACK_QUORUM as usize - 1, 4_385_964_912, ENDS);
+    let price = settle_price(&r.iter().map(|x| x.1).collect::<Vec<_>>());
+    let late = (ENDS + FALLBACK_DELAY) as u64;
+    assert!(spend(
+        &v,
+        &r,
+        0,
+        &holder(),
+        WHO_HOLDER,
+        PATH_SETTLE_LATE,
+        payout_outs(&v, price),
+        late
+    )
+    .is_err());
+}
+
+fn mutual(
+    v: &P2pVault,
+    first: &Keypair,
+    who: i64,
+    other: &Keypair,
+    outputs: Vec<TransactionOutput>,
+) -> Result<(), String> {
+    let utxo = UtxoEntry::new(VAULT as u64, p2p_spk(v), 0, false, None);
+    let placeholder = pay_to_script_hash_signature_script(
+        p2p_redeem(v),
+        mutual_pushes(&[0u8; 65], &[0u8; 65], who),
+    )
+    .unwrap();
+    let budget = settle_budget(&placeholder);
+    let mut input = TransactionInput::new_with_compute_budget(
+        TransactionOutpoint::new(Default::default(), 0),
+        vec![],
+        0,
+        budget,
+    );
+    let tx0 = Transaction::new(
+        1,
+        vec![input.clone()],
+        outputs.clone(),
+        0,
+        Default::default(),
+        0,
+        vec![],
+    );
+    let mtx = MutableTransaction::with_entries(tx0, vec![utxo.clone()]);
+    let reused = SigHashReusedValuesUnsync::new();
+    let h = calc_schnorr_signature_hash(&mtx.as_verifiable(), 0, SIG_HASH_ALL, &reused);
+    let sign = |k: &Keypair| {
+        let mut s = Secp256k1::new()
+            .sign_schnorr_no_aux_rand(&Message::from_digest(h.as_bytes()), k)
+            .serialize()
+            .to_vec();
+        s.push(SIG_HASH_ALL.to_u8());
+        s
+    };
+    input.signature_script = pay_to_script_hash_signature_script(
+        p2p_redeem(v),
+        mutual_pushes(&sign(first), &sign(other), who),
+    )
+    .unwrap();
+    let tx = Transaction::new(
+        1,
+        vec![input.clone()],
+        outputs,
+        0,
+        Default::default(),
+        0,
+        vec![],
+    );
+    let ptx = PopulatedTransaction::new(&tx, vec![utxo.clone()]);
+    let cache = Cache::new(10);
+    let reused = SigHashReusedValuesUnsync::new();
+    let mut vm = TxScriptEngine::from_transaction_input_with_script_units_limit(
+        &ptx,
+        &input,
+        0,
+        &utxo,
+        EngineCtx::new(&cache).with_reused(&reused),
+        Default::default(),
+        kaspa_consensus_core::tx::ComputeCommit::from(
+            kaspa_consensus_core::mass::ComputeBudget::from(budget),
+        )
+        .allowed_script_units(),
+    );
+    vm.execute().map_err(|e| e.to_string())
+}
+
+#[test]
+fn holder_and_miner_can_agree_any_split_any_time() {
+    let v = vault();
+    let outs = vec![
+        TransactionOutput::new(200 * KAS as u64, p2pk_spk(&x(&holder()))),
+        TransactionOutput::new(99 * KAS as u64, p2pk_spk(&x(&miner()))),
+    ];
+    assert_eq!(
+        mutual(&v, &holder(), WHO_HOLDER, &miner(), outs.clone()),
+        Ok(())
+    );
+    assert_eq!(
+        mutual(&v, &miner(), WHO_MINER, &holder(), outs.clone()),
+        Ok(())
+    );
+    // even while closing
+    let (_, med) = dip_reports(R_DIP);
+    assert_eq!(
+        mutual(
+            &v.closing(R_DIP, med),
+            &holder(),
+            WHO_HOLDER,
+            &miner(),
+            outs
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn mutual_needs_both_parties() {
+    let v = vault();
+    let outs = vec![TransactionOutput::new(
+        299 * KAS as u64,
+        p2pk_spk(&x(&holder())),
+    )];
+    // holder plus an outsider, or the holder twice
+    assert!(mutual(&v, &holder(), WHO_HOLDER, &outsider(), outs.clone()).is_err());
+    assert!(mutual(&v, &holder(), WHO_HOLDER, &holder(), outs.clone()).is_err());
+    assert!(mutual(&v, &miner(), WHO_MINER, &miner(), outs).is_err());
+}

@@ -27,6 +27,11 @@
 //!   100 M-watt moved, all of it from 1,000 M-watt) goes to the miner's fee box: the last input and the
 //!   last output, gaining at least the fee. (For this path the `keys` push carries the new holder's key
 //!   and `r` the units moved.)
+//! * **5 late settle** (open or closing), after CLTV(ENDS + 24 h): like settle, but only
+//!   `FALLBACK_QUORUM` (33 of 64) signatures are needed, so a handful of nodes refusing to sign can't
+//!   freeze the vault.
+//! * **6 mutual** (any state, any time): the holder **and** the miner both sign, and the outputs are
+//!   whatever they agreed. No oracle at all. (The `keys` push carries the miner's signature.)
 //!
 //! Payout: output 0 pays the holder at least `min(owed, vault)`, `owed = price x units x kWh price`; output 1
 //! pays the miner the rest minus at most `FEE_MAX` of network fee.
@@ -45,6 +50,12 @@ pub const PATH_CLOSE: i64 = 1;
 pub const PATH_CHALLENGE: i64 = 2;
 pub const PATH_FINALIZE: i64 = 3;
 pub const PATH_TRANSFER: i64 = 4;
+pub const PATH_SETTLE_LATE: i64 = 5;
+pub const PATH_MUTUAL: i64 = 6;
+/// If a vault still hasn't settled this long after its end (24 hours), it can settle with only a
+/// simple majority of the committee signing, so a few striking nodes can't freeze it.
+pub const FALLBACK_DELAY: i64 = 24 * 3600 * 10;
+pub const FALLBACK_QUORUM: i64 = 33;
 /// The usage fee rises one tenth per this many units moved (100 M-watt).
 pub const FEE_STEP_UNITS: i64 = 100_000;
 pub const WHO_HOLDER: i64 = 0;
@@ -219,7 +230,7 @@ fn p2pk_spk_bytes(s: &mut S, key: &str) -> Result<(), ScriptBuilderError> {
 /// Verify the signed reports for round `r_name` and push their median as "med" (no other residue).
 fn median_of_reports(s: &mut S, r_name: &str) -> Result<(), ScriptBuilderError> {
     s.pick(r_name)?.num(8)?.op(OpNum2Bin, 2, 1, "R8")?;
-    s.pick("m")?.num(QUORUM)?.verify(OpGreaterThanOrEqual)?;
+    s.pick("m")?.pick("q")?.verify(OpGreaterThanOrEqual)?;
     s.pick("m")?
         .num(COMMITTEE as i64)?
         .verify(OpLessThanOrEqual)?;
@@ -605,6 +616,27 @@ fn body(own_len: usize) -> Result<Vec<u8>, ScriptBuilderError> {
     s.b.add_op(OpEndIf)?;
     s.op(OpCheckSig, 2, 1, "ok")?.op(OpVerify, 1, 0, "")?;
 
+    // Mutual: the other party signs too (its signature rides in the `keys` push); no oracle.
+    s.pick("path")?
+        .num(PATH_MUTUAL)?
+        .op(OpNumEqual, 2, 1, "mu")?;
+    s.op(OpIf, 1, 0, "")?;
+    let before_mutual = s.st.clone();
+    s.pick("keys")?;
+    s.pick("who")?
+        .num(WHO_HOLDER)?
+        .op(OpNumEqual, 2, 1, "isH")?;
+    s.op(OpIf, 1, 0, "")?;
+    s.pick("mk")?;
+    s.b.add_op(OpElse)?;
+    s.st.pop();
+    s.pick("hk")?;
+    s.b.add_op(OpEndIf)?;
+    s.op(OpCheckSig, 2, 1, "ok")?.op(OpVerify, 1, 0, "")?;
+    finish(&mut s)?;
+    s.b.add_op(OpElse)?;
+    s.st = before_mutual;
+
     // Transfer is its own branch; everything else prices with the committee.
     s.pick("path")?
         .num(PATH_TRANSFER)?
@@ -622,9 +654,21 @@ fn body(own_len: usize) -> Result<Vec<u8>, ScriptBuilderError> {
     s.pick("path")?
         .num(PATH_SETTLE)?
         .op(OpNumEqual, 2, 1, "c")?;
+    s.pick("path")?
+        .num(PATH_SETTLE_LATE)?
+        .op(OpNumEqual, 2, 1, "c2")?;
+    s.op(OpBoolOr, 2, 1, "c")?;
     s.op(OpIf, 1, 0, "")?;
     let base = s.st.clone();
-    s.pick("endsn")?.op(OpCheckLockTimeVerify, 1, 0, "")?;
+    // not before ENDS, or ENDS + 24 h for the late settle
+    s.pick("endsn")?;
+    s.pick("path")?
+        .num(PATH_SETTLE_LATE)?
+        .op(OpNumEqual, 2, 1, "late")?;
+    s.num(FALLBACK_DELAY)?
+        .op(OpMul, 2, 1, "d")?
+        .op(OpAdd, 2, 1, "t")?;
+    s.op(OpCheckLockTimeVerify, 1, 0, "")?;
     s.pick("endsn")?;
     s.name_top("R");
     s.b.add_op(OpElse)?;
@@ -660,6 +704,19 @@ fn body(own_len: usize) -> Result<Vec<u8>, ScriptBuilderError> {
     s.name_top("R");
     s.b.add_op(OpEndIf)?;
     s.b.add_op(OpEndIf)?;
+    s.b.add_op(OpEndIf)?;
+
+    // How many signed prices are needed: the committee quorum, or a simple majority when late.
+    s.pick("path")?
+        .num(PATH_SETTLE_LATE)?
+        .op(OpNumEqual, 2, 1, "late")?;
+    s.op(OpIf, 1, 0, "")?;
+    s.num(FALLBACK_QUORUM)?;
+    s.name_top("q");
+    s.b.add_op(OpElse)?;
+    s.st.pop();
+    s.num(QUORUM)?;
+    s.name_top("q");
     s.b.add_op(OpEndIf)?;
 
     // The price: the committee median for round R, or the stored closing price on finalize.
@@ -715,6 +772,7 @@ fn body(own_len: usize) -> Result<Vec<u8>, ScriptBuilderError> {
     s.b.add_op(OpEndIf)?;
     s.b.add_op(OpEndIf)?;
     s.b.add_op(OpEndIf)?; // transfer / priced paths
+    s.b.add_op(OpEndIf)?; // mutual / the rest
     Ok(s.b.drain())
 }
 
@@ -857,4 +915,21 @@ impl P2pVault {
             ..self.clone()
         }
     }
+}
+
+/// Pushes for the mutual path: `first_sig` by `who`, `other_sig` by the other party.
+pub fn mutual_pushes(first_sig: &[u8], other_sig: &[u8], who: i64) -> Vec<u8> {
+    let mut b = ScriptBuilder::new();
+    for _ in 0..COMMITTEE {
+        b.add_data(&[]).unwrap();
+        b.add_i64(0).unwrap();
+        b.add_i64(0).unwrap();
+    }
+    b.add_i64(0).unwrap();
+    b.add_data(other_sig).unwrap();
+    b.add_i64(0).unwrap();
+    b.add_data(first_sig).unwrap();
+    b.add_i64(who).unwrap();
+    b.add_i64(PATH_MUTUAL).unwrap();
+    b.drain()
 }

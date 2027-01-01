@@ -418,6 +418,14 @@ moves the price about 0.04% instead of 0.07%) and **FEE_MAX 0.1 KAS** (a 56-sign
 measures mass about 77,500, fee about 0.085 KAS, so the most a holder can shift from the miner's
 remainder is about 0.015 KAS).
 
+Fallbacks (after the bad-actor simulation showed 9 non-signing nodes could freeze settlement):
+**late settle** (path 5) after ENDS + 24 h needs only 33 of 64 signatures, and **mutual** (path 6)
+lets the holder and the miner both sign any split at any time, with no oracle. Trade-off measured:
+a settler cherry-picking 33 of 64 holds up to 16 colluding liars (0.44% off) but 17 capture it, so
+the late path is a backstop only; either party can settle with 56 signatures from the moment the
+term ends, and the miner bot and wallet watcher should do so. Liveness: settles on time with up to
+8 nodes silent, and after 24 h with up to 31 silent.
+
 Build list: (1) peer-to-peer mint flow (miner co-signs through the offer's miner path; bot and
 CLI), (2) stake registry, (3) settlement from 48-of-64 node signatures with the trimmed mean,
 (4) challenge-window early close, with early close, challenge and settlement limited to the
