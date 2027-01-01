@@ -19,6 +19,9 @@
 //!   mwatt-net p2p-sell <mwatt> <kas>    offer part of your vault; writes mwatt-trade-offer.txt for the buyer
 //!   mwatt-net p2p-buy <offer file>      buyer: build the trade, sign your KAS; writes mwatt-trade-proposal.txt
 //!   mwatt-net p2p-accept <proposal>     seller: check it pays your price, sign, submit (atomic)
+//!   mwatt-net p2p-list <kas> | p2p-unlist  list your vault for sale on chain (anyone can take it)
+//!   mwatt-net p2p-take <file> <mwatt>  buy part or all of a listing; the seller is paid by the covenant
+//!   mwatt-net p2p-receive <file>        load a vault sent to you (or what is left of your listing)
 //!   mwatt-net p2p-settle <kas_usd>      after the term: 11 of the vault's 13 nodes sign, pay out at the median
 //!   mwatt-net p2p-close <kas_usd>       start an early close (the median must show backing <= 110%)
 //!   mwatt-net p2p-challenge <kas_usd>   cancel a started close with a newer round above 110%
@@ -364,6 +367,7 @@ fn save_p2p(v: &mwatt_covenant::p2p::P2pVault, tx: kaspa_hashes::Hash, index: u3
         ("p2p_miner", hex::encode(v.miner_key)),
         ("p2p_committee", hex::encode(v.committee_hash)),
         ("p2p_tr", v.tally_round.to_string()),
+        ("p2p_ask", v.ask.to_string()),
         ("p2p_tally", tally),
     ]);
 }
@@ -410,6 +414,9 @@ fn load_p2p() -> (mwatt_covenant::p2p::P2pVault, cov::Utxo) {
         miner_key: k32("p2p_miner"),
         committee_hash: k32("p2p_committee"),
         tally_round: state_get("p2p_tr")
+            .and_then(|x| x.parse().ok())
+            .unwrap_or(0),
+        ask: state_get("p2p_ask")
             .and_then(|x| x.parse().ok())
             .unwrap_or(0),
         tally,
@@ -771,6 +778,43 @@ async fn find_feebox(c: &KaspaRpcClient, o: &Opts, miner: &[u8; 32]) -> cov::Utx
         .unwrap_or_else(|| {
             die("the miner's fee box is not on chain - the miner runs `feebox-create` first")
         })
+}
+
+const LISTING_FILE: &str = "mwatt-listing.txt";
+const RECEIPT_FILE: &str = "mwatt-received.txt";
+
+/// `<tx> <index> <kas> <ask> <vault fields>`: a vault someone can pick up (a listing to take, or a
+/// vault sent to you), so another folder can load it.
+fn vault_file(
+    id: kaspa_hashes::Hash,
+    index: u32,
+    kas: u64,
+    v: &mwatt_covenant::p2p::P2pVault,
+) -> String {
+    format!(
+        "{} {index} {kas} {} {}\n",
+        hex::encode(id.as_bytes()),
+        v.ask,
+        vault_line(v)
+    )
+}
+fn read_vault_file(path: &str) -> (mwatt_covenant::p2p::P2pVault, cov::Utxo) {
+    let t = fs::read_to_string(path).unwrap_or_else(|_| die(&format!("cannot read {path}")));
+    let f: Vec<&str> = t.split_whitespace().collect();
+    if f.len() != 15 {
+        die("vault file is damaged");
+    }
+    let n = |i: usize| {
+        f[i].parse::<u64>()
+            .unwrap_or_else(|_| die("vault file is damaged"))
+    };
+    let mut v = vault_from(&f[4..]);
+    v.ask = n(3) as i64;
+    let u = (
+        TransactionOutpoint::new(hash_of(f[0]), n(1) as u32),
+        UtxoEntry::new(n(2), mwatt_covenant::p2p::p2p_spk(&v), 0, false, None),
+    );
+    (v, u)
 }
 
 async fn daa_now(c: &KaspaRpcClient) -> i64 {
@@ -2158,6 +2202,12 @@ async fn main() {
                 ("feebox_index", last.to_string()),
                 ("feebox_kas", tx.outputs[last].value.to_string()),
             ]);
+            fs::write(
+                RECEIPT_FILE,
+                vault_file(id, 0, tx.outputs[0].value, &_theirs),
+            )
+            .unwrap_or_else(|e| die(&format!("{e}")));
+            println!("the recipient loads it with `mwatt-net p2p-receive {RECEIPT_FILE}` in their folder");
             match mine {
                 Some(m) => save_p2p(&m, id, 1, tx.outputs[1].value),
                 None => state_set(&[("p2p_tx", String::new())]),
@@ -2318,6 +2368,93 @@ async fn main() {
             println!(
                 "closed by mutual agreement - holder {:.4} KAS - tx {id}",
                 tx.outputs[0].value as f64 / 1e8
+            );
+        }
+        Some("p2p-list") | Some("p2p-unlist") => {
+            // holder: put the vault up for sale on chain at a price per M-watt (or take it down)
+            let ask = if o.args[0] == "p2p-unlist" {
+                0
+            } else {
+                (f64_arg(&o, 1, "p2p-list <kas per M-watt>") * SOMPI as f64).round() as i64
+            };
+            let k = load_key();
+            let (v, u) = load_p2p();
+            let c = connect(&o).await;
+            let coins = utxos_of(&c, &address_of(&k)).await;
+            let (tx, _, next) =
+                cov::build_p2p_list(&k, &v, &u, ask, &coins).unwrap_or_else(|e| die(&e));
+            let id = c
+                .submit_transaction(RpcTransaction::from(&tx), false)
+                .await
+                .unwrap_or_else(|e| die(&format!("node refused: {e}")));
+            save_p2p(&next, id, 0, tx.outputs[0].value);
+            if ask > 0 {
+                fs::write(LISTING_FILE, vault_file(id, 0, tx.outputs[0].value, &next))
+                    .unwrap_or_else(|e| die(&format!("{e}")));
+                println!(
+                    "listed {:.3} M-watt at {:.4} KAS each - tx {id}\nbuyers take it with `mwatt-net p2p-take {LISTING_FILE} <mwatt>` (no signature from you needed)",
+                    v.units as f64 / 1000.0,
+                    ask as f64 / 1e8
+                );
+            } else {
+                println!("unlisted - tx {id}");
+            }
+        }
+        Some("p2p-take") => {
+            // anyone: buy part or all of a listed vault; the seller is paid by the covenant's rules
+            let usage = "p2p-take <listing file> <mwatt>";
+            let path = o.args.get(1).cloned().unwrap_or_else(|| die(usage));
+            let units = (f64_arg(&o, 2, usage) * 1000.0).round() as i64;
+            let (v, u) = read_vault_file(&path);
+            let k = load_key();
+            let c = connect(&o).await;
+            let coins = utxos_of(&c, &address_of(&k)).await;
+            let fb = find_feebox(&c, &o, &v.miner_key).await;
+            let (tx, _, theirs, rest) =
+                cov::build_p2p_take(&k, &v, &u, units, &coins, &fb).unwrap_or_else(|e| die(&e));
+            let id = c
+                .submit_transaction(RpcTransaction::from(&tx), false)
+                .await
+                .unwrap_or_else(|e| die(&format!("node refused: {e}")));
+            save_p2p(&theirs, id, 0, tx.outputs[0].value);
+            let receipt = match &rest {
+                Some(r) => vault_file(id, 1, tx.outputs[1].value, r),
+                None => format!("{} sold-out\n", hex::encode(id.as_bytes())),
+            };
+            fs::write("mwatt-take-receipt.txt", receipt).unwrap_or_else(|e| die(&format!("{e}")));
+            println!(
+                "bought {:.3} M-watt for {:.4} KAS (+ usage fee {:.6}) - tx {id}\ngive mwatt-take-receipt.txt to the seller (`p2p-receive` it) so their folder follows what is left",
+                units as f64 / 1000.0,
+                mwatt_covenant::p2p::take_price(v.ask, units) as f64 / 1e8,
+                mwatt_covenant::p2p::usage_fee(&v, units) as f64 / 1e8
+            );
+        }
+        Some("p2p-receive") => {
+            // load a vault file into this folder: a vault sent to you, or what is left of your listing
+            let path = o
+                .args
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| die("p2p-receive <file>"));
+            if fs::read_to_string(&path)
+                .unwrap_or_default()
+                .contains("sold-out")
+            {
+                state_set(&[("p2p_tx", String::new())]);
+                println!("your listing sold out - no vault left in this folder");
+                return;
+            }
+            let (v, u) = read_vault_file(&path);
+            let k = load_key();
+            if v.holder_key != cov::xonly(&k) {
+                die("that vault is not held by this folder's key");
+            }
+            save_p2p(&v, u.0.transaction_id, u.0.index, u.1.amount);
+            println!(
+                "loaded {:.3} M-watt vault {}:{}",
+                v.units as f64 / 1000.0,
+                u.0.transaction_id,
+                u.0.index
             );
         }
         Some("p2p-settle") | Some("p2p-close") | Some("p2p-challenge") | Some("p2p-finalize") => {

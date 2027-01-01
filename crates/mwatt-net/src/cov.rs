@@ -2700,6 +2700,90 @@ pub fn build_p2p_mutual(
     Ok(mtx.tx)
 }
 
+/// List this vault for sale at `ask` sompi per whole M-watt (0 unlists). Holder only.
+pub fn build_p2p_list(
+    holder: &Keypair,
+    vault: &P2pVault,
+    vault_utxo: &Utxo,
+    ask: i64,
+    coins: &[Utxo],
+) -> Result<(Transaction, Vec<UtxoEntry>, P2pVault), String> {
+    if xonly(holder) != vault.holder_key {
+        return Err("only the holder can list this vault".into());
+    }
+    let next = vault.listed(ask);
+    let (pay, _) = pick(coins, 200_000_000)?;
+    let (tx, e) = build_p2p_spend(
+        holder,
+        vault,
+        vault_utxo,
+        |sig| p2pv::list_pushes(ask, sig),
+        &pay,
+        None,
+        0,
+        |fee, extra| {
+            let mut o = vec![TransactionOutput::new(
+                vault_utxo.1.amount,
+                p2pv::p2p_spk(&next),
+            )];
+            o.extend(change_out(holder, extra, fee));
+            o
+        },
+    )?;
+    Ok((tx, e, next))
+}
+
+/// Take `units` of a listed vault: the seller is paid the asking price and the taker gets the
+/// units, in one transaction, with no signature from the seller. The taker pays the price, the
+/// usage fee (to the miner's fee box, last) and the network fee. Returns (tx, entries, the
+/// taker's vault, the seller's listed remainder).
+pub fn build_p2p_take(
+    taker: &Keypair,
+    vault: &P2pVault,
+    vault_utxo: &Utxo,
+    units: i64,
+    coins: &[Utxo],
+    feebox_utxo: &Utxo,
+) -> Result<(Transaction, Vec<UtxoEntry>, P2pVault, Option<P2pVault>), String> {
+    if vault.ask <= 0 {
+        return Err("this vault is not listed for sale".into());
+    }
+    if units <= 0 || units > vault.units {
+        return Err("take between 0 and all of the listing's units".into());
+    }
+    let to = xonly(taker);
+    let amt = vault_utxo.1.amount;
+    let share = amt * units as u64 / vault.units as u64;
+    let theirs = vault.part(units, to);
+    let rest = (units < vault.units).then(|| vault.left_after_take(units));
+    let price = p2pv::take_price(vault.ask, units) as u64;
+    let fee_u = p2pv::usage_fee(vault, units) as u64;
+    let (pay, _) = pick(coins, price + fee_u + 200_000_000)?;
+    let (tx, e) = build_p2p_spend(
+        taker,
+        vault,
+        vault_utxo,
+        |_| p2pv::take_pushes(&to, units),
+        &pay,
+        Some(feebox_utxo),
+        0,
+        |fee, extra| {
+            let mut o = vec![TransactionOutput::new(share, p2pv::p2p_spk(&theirs))];
+            if let Some(r) = &rest {
+                o.push(TransactionOutput::new(amt - share, p2pv::p2p_spk(r)));
+            }
+            o.push(p2pk_out(&vault.holder_key, price));
+            o.extend(change_out(taker, extra, price + fee_u + fee));
+            o.push(TransactionOutput::new(
+                feebox_utxo.1.amount + fee_u,
+                feebox_utxo.1.script_public_key.clone(),
+            ));
+            o
+        },
+    )?;
+    Ok((tx, e, theirs, rest))
+}
+
 #[cfg(test)]
 mod p2p_flow_tests {
     use super::*;
@@ -2997,6 +3081,70 @@ mod p2p_flow_tests {
                 <= kaspa_consensus_core::mass::ScriptUnits(1_500_000)
         );
         assert!(build_p2p_mutual(&w.user, &w.user, &w.vault, &w.vault_utxo, w.price).is_err());
+    }
+
+    #[test]
+    fn list_then_a_stranger_takes_part_and_the_rest_stays_listed() {
+        let w = minted();
+        let fb = (
+            TransactionOutpoint::new(Hash::from_bytes([5; 32]), 0),
+            UtxoEntry::new(
+                100_000_000,
+                feebox::feebox_spk(&w.vault.miner_key),
+                5,
+                false,
+                None,
+            ),
+        );
+        let ask = 30_000_000; // 0.3 KAS per M-watt
+        let (tx, e, listed) = build_p2p_list(
+            &w.user,
+            &w.vault,
+            &w.vault_utxo,
+            ask,
+            &[coin(&w.user, 140, 10)],
+        )
+        .unwrap();
+        assert_eq!(verify(&tx, &e), Ok(()));
+        assert!(build_p2p_list(
+            &w.friend,
+            &w.vault,
+            &w.vault_utxo,
+            ask,
+            &[coin(&w.friend, 141, 10)]
+        )
+        .is_err());
+        // the friend takes 30 M-watt with no signature from the seller
+        let (tx2, e2, theirs, rest) = build_p2p_take(
+            &w.friend,
+            &listed,
+            &at(&tx, 0, None),
+            30_000,
+            &[coin(&w.friend, 142, 50)],
+            &fb,
+        )
+        .unwrap();
+        assert_eq!(verify(&tx2, &e2), Ok(()));
+        assert_eq!(theirs.holder_key, xonly(&w.friend));
+        assert_eq!(theirs.ask, 0);
+        let rest = rest.unwrap();
+        assert_eq!(rest.ask, ask);
+        assert_eq!(
+            tx2.outputs[2].value,
+            mwatt_covenant::p2p::take_price(ask, 30_000) as u64
+        );
+        // both can still settle at term end
+        for (i, (v, u, who)) in [
+            (theirs, at(&tx2, 0, None), &w.friend),
+            (rest, at(&tx2, 1, None), &w.user),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (v, u) = gather(&w, &v, &u, v.ends_at, w.price, 40, 150 + 10 * i as u8);
+            let (stx, se) = build_p2p_payout(who, &v, &u, false).unwrap();
+            assert_eq!(verify(&stx, &se), Ok(()));
+        }
     }
 
     /// Collect `n` node prices for `round` into the vault in batches of 13 (each batch verified).

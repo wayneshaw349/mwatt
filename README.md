@@ -152,3 +152,15 @@ seller:  mwatt-net p2p-accept mwatt-trade-proposal.txt  # checks price and split
 One transaction: the buyer's KAS reaches the seller and the M-watt reaches the buyer together, or
 neither happens. The buyer pays the usage fee (to the miner's fee box, found on chain) and the
 network fee.
+
+## On-chain order book (replaces the trading pool)
+
+```
+holder:  mwatt-net p2p-list 0.3            # list your vault at 0.3 KAS per M-watt (p2p-unlist takes it down)
+anyone:  mwatt-net p2p-take mwatt-listing.txt 3   # buy 3 M-watt; the seller is paid by the covenant, no signature needed
+seller:  mwatt-net p2p-receive mwatt-take-receipt.txt   # follow what is left of the listing
+send:    mwatt-net p2p-send <address> <mwatt>  then the recipient runs  mwatt-net p2p-receive mwatt-received.txt
+```
+
+Buy side = miner offers (mint at the cheapest quote); sell side = listed vaults. Partial fills keep
+the rest listed at the same price. No pool, no exchange, and the price can't be changed by a buyer.

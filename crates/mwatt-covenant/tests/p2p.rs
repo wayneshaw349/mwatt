@@ -750,6 +750,28 @@ fn transfer_tx(
     signer: &Keypair,
     outputs: Vec<TransactionOutput>,
 ) -> Result<(), String> {
+    fee_tx(
+        v,
+        |sig| transfer_pushes(&to, units, sig),
+        Some(signer),
+        outputs,
+    )
+}
+fn take_tx(
+    v: &P2pVault,
+    to: [u8; 32],
+    units: i64,
+    outputs: Vec<TransactionOutput>,
+) -> Result<(), String> {
+    fee_tx(v, |_| take_pushes(&to, units), None, outputs)
+}
+/// Vault (input 0) + the miner's fee box (last input), with `pushes(sig)` on the vault.
+fn fee_tx(
+    v: &P2pVault,
+    pushes: impl Fn(&[u8]) -> Vec<u8>,
+    signer: Option<&Keypair>,
+    outputs: Vec<TransactionOutput>,
+) -> Result<(), String> {
     let utxo = UtxoEntry::new(VAULT as u64, p2p_spk(v), 0, false, None);
     let (fb_in, _) = feebox_io(0);
     let fb_sig = pay_to_script_hash_signature_script(
@@ -758,8 +780,7 @@ fn transfer_tx(
     )
     .unwrap();
     let placeholder =
-        pay_to_script_hash_signature_script(p2p_redeem(v), transfer_pushes(&to, units, &[0u8; 65]))
-            .unwrap();
+        pay_to_script_hash_signature_script(p2p_redeem(v), pushes(&[0u8; 65])).unwrap();
     let budget = settle_budget(&placeholder);
     let mut inputs = vec![
         TransactionInput::new_with_compute_budget(
@@ -788,14 +809,19 @@ fn transfer_tx(
     let mtx = MutableTransaction::with_entries(tx0, entries.clone());
     let reused = SigHashReusedValuesUnsync::new();
     let h = calc_schnorr_signature_hash(&mtx.as_verifiable(), 0, SIG_HASH_ALL, &reused);
-    let mut sig = Secp256k1::new()
-        .sign_schnorr_no_aux_rand(&Message::from_digest(h.as_bytes()), signer)
-        .serialize()
-        .to_vec();
-    sig.push(SIG_HASH_ALL.to_u8());
+    let sig = match signer {
+        Some(k) => {
+            let mut s = Secp256k1::new()
+                .sign_schnorr_no_aux_rand(&Message::from_digest(h.as_bytes()), k)
+                .serialize()
+                .to_vec();
+            s.push(SIG_HASH_ALL.to_u8());
+            s
+        }
+        None => vec![],
+    };
     inputs[0].signature_script =
-        pay_to_script_hash_signature_script(p2p_redeem(v), transfer_pushes(&to, units, &sig))
-            .unwrap();
+        pay_to_script_hash_signature_script(p2p_redeem(v), pushes(&sig)).unwrap();
     let tx = Transaction::new(1, inputs.clone(), outputs, 0, Default::default(), 0, vec![]);
     let ptx = PopulatedTransaction::new(&tx, entries.clone());
     for i in 0..2 {
@@ -907,6 +933,140 @@ fn no_transfers_while_closing_or_during_a_collection() {
         split_outs(&t, 40_000, fee)
     )
     .is_err());
+}
+
+// ---------------- order book: list and take ----------------
+
+const ASK: i64 = 30_000_000; // 0.3 KAS per whole M-watt
+
+#[test]
+fn the_holder_lists_reprices_and_unlists() {
+    let v = vault();
+    let listed = vec![TransactionOutput::new(
+        VAULT as u64,
+        p2p_spk(&v.listed(ASK)),
+    )];
+    assert_eq!(
+        run(
+            &v,
+            |s| list_pushes(ASK, s),
+            Some(&holder()),
+            listed.clone(),
+            0
+        )
+        .map(|_| ()),
+        Ok(())
+    );
+    assert!(run(
+        &v,
+        |s| list_pushes(ASK, s),
+        Some(&miner()),
+        listed.clone(),
+        0
+    )
+    .is_err());
+    assert!(run(&v, |s| list_pushes(ASK, s), Some(&outsider()), listed, 0).is_err());
+    let l = v.listed(ASK);
+    let off = vec![TransactionOutput::new(VAULT as u64, p2p_spk(&vault()))];
+    assert!(run(&l, |s| list_pushes(0, s), Some(&holder()), off, 0).is_ok());
+    // not while closing or collecting
+    let c = vault().closing(R_DIP, DIP);
+    let out = vec![TransactionOutput::new(
+        VAULT as u64,
+        p2p_spk(&c.listed(ASK)),
+    )];
+    assert!(run(&c, |s| list_pushes(ASK, s), Some(&holder()), out, 0).is_err());
+}
+
+fn take_outs(v: &P2pVault, units: i64, pay: i64, pay_to: [u8; 32]) -> Vec<TransactionOutput> {
+    let share = VAULT * units / v.units;
+    let mut o = vec![TransactionOutput::new(
+        share as u64,
+        p2p_spk(&v.part(units, x(&new_owner()))),
+    )];
+    if units < v.units {
+        o.push(TransactionOutput::new(
+            (VAULT - share) as u64,
+            p2p_spk(&v.left_after_take(units)),
+        ));
+    }
+    o.push(TransactionOutput::new(pay as u64, p2pk_spk(&pay_to)));
+    o.push(feebox_io(usage_fee(v, units) as u64).1);
+    o
+}
+
+#[test]
+fn anyone_can_take_a_listing_and_the_seller_is_paid() {
+    let v = vault().listed(ASK);
+    let part = 40_000;
+    let price = take_price(ASK, part);
+    assert_eq!(price, 1_200_000_000); // 40 M-watt x 0.3 KAS = 12 KAS
+    assert_eq!(
+        take_tx(
+            &v,
+            x(&new_owner()),
+            part,
+            take_outs(&v, part, price, x(&holder()))
+        ),
+        Ok(())
+    );
+    // the whole listing
+    let all = take_price(ASK, v.units);
+    assert_eq!(
+        take_tx(
+            &v,
+            x(&new_owner()),
+            v.units,
+            take_outs(&v, v.units, all, x(&holder()))
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn a_take_cannot_underpay_redirect_or_touch_an_unlisted_vault() {
+    let v = vault().listed(ASK);
+    let part = 40_000;
+    let price = take_price(ASK, part);
+    assert!(take_tx(
+        &v,
+        x(&new_owner()),
+        part,
+        take_outs(&v, part, price - 1, x(&holder()))
+    )
+    .is_err());
+    assert!(take_tx(
+        &v,
+        x(&new_owner()),
+        part,
+        take_outs(&v, part, price, x(&outsider()))
+    )
+    .is_err());
+    // the units left must stay listed at the same price, the seller's
+    let mut o = take_outs(&v, part, price, x(&holder()));
+    o[1] = TransactionOutput::new(o[1].value, p2p_spk(&v.part(v.units - part, v.holder_key)));
+    assert!(take_tx(&v, x(&new_owner()), part, o).is_err());
+    // unlisted vault, or more units than it holds
+    let u = vault();
+    assert!(take_tx(
+        &u,
+        x(&new_owner()),
+        part,
+        take_outs(&u, part, price, x(&holder()))
+    )
+    .is_err());
+    assert!(take_tx(
+        &v,
+        x(&new_owner()),
+        v.units + 1,
+        take_outs(&v, v.units, price, x(&holder()))
+    )
+    .is_err());
+    // the usage fee still goes to the miner
+    let mut o = take_outs(&v, part, price, x(&holder()));
+    let last = o.len() - 1;
+    o[last] = feebox_io(0).1;
+    assert!(take_tx(&v, x(&new_owner()), part, o).is_err());
 }
 
 // ---------------- mutual ----------------

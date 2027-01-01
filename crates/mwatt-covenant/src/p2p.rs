@@ -54,6 +54,8 @@ pub const PATH_TRANSFER: i64 = 4;
 pub const PATH_SETTLE_LATE: i64 = 5;
 pub const PATH_MUTUAL: i64 = 6;
 pub const PATH_COLLECT: i64 = 7;
+pub const PATH_LIST: i64 = 8;
+pub const PATH_TAKE: i64 = 9;
 /// How long after the term ends the late settle (fewer prices) opens: 24 hours of DAA score.
 pub const FALLBACK_DELAY: i64 = 24 * 3600 * 10;
 /// Prices the late settle needs.
@@ -81,8 +83,8 @@ pub const CLOSE_AT_PCT: i64 = 110;
 /// Marks an unused tally slot; larger than any price, so it sorts last.
 pub const EMPTY: i64 = i64::MAX;
 const LIST_BYTES: usize = COMMITTEE * 8;
-/// Header bytes: ten 8-byte fields, the list (PUSHDATA2), the flags and three 32-byte keys.
-const HDR: usize = 10 * 9 + 3 + LIST_BYTES + 1 + COMMITTEE + 3 * 33;
+/// Header bytes: eleven 8-byte fields, the list (PUSHDATA2), the flags and three 32-byte keys.
+const HDR: usize = 11 * 9 + 3 + LIST_BYTES + 1 + COMMITTEE + 3 * 33;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct P2pVault {
@@ -99,6 +101,8 @@ pub struct P2pVault {
     pub close_price: i64,
     /// Full usage fee in sompi per transfer (smaller transfers pay their share), fixed at mint.
     pub fee_per_transfer: i64,
+    /// Asking price while listed for sale, in sompi per whole M-watt (0 = not listed).
+    pub ask: i64,
     pub holder_key: [u8; 32],
     pub miner_key: [u8; 32],
     /// blake2b of the 64 registry keys, concatenated in order.
@@ -573,7 +577,7 @@ fn collect(s: &mut S, own_len: usize) -> Result<(), ScriptBuilderError> {
     s.drop_named("R8")?;
     s.num(0)?.op(OpTxInputAmount, 1, 1, "myamt")?;
     expect_vault(
-        s, 0, "units", "staten", "crn", "cpn", "r", "N", "L", "F", "hk", "myamt", own_len,
+        s, 0, "units", "staten", "crn", "cpn", "askn", "r", "N", "L", "F", "hk", "myamt", own_len,
     )?;
     Ok(())
 }
@@ -588,6 +592,7 @@ fn expect_vault(
     state: &str,
     cr: &str,
     cp: &str,
+    ask: &str,
     tr: &str,
     tn: &str,
     list: &str,
@@ -601,7 +606,7 @@ fn expect_vault(
         .num(8)?
         .op(OpNum2Bin, 2, 1, "x")?
         .op(OpCat, 2, 1, "new")?;
-    for f in ["kwh", "endsn", "openedn", state, cr, cp, "fee", tr, tn] {
+    for f in ["kwh", "endsn", "openedn", state, cr, cp, "fee", ask, tr, tn] {
         s.data(&[0x08])?.op(OpCat, 2, 1, "new")?;
         s.pick(f)?
             .num(8)?
@@ -664,7 +669,7 @@ fn body(own_len: usize) -> Result<Vec<u8>, ScriptBuilderError> {
     }
     for n in [
         "m", "keys", "r", "asig", "who", "path", "units", "kwh", "ends", "opened", "state", "cr",
-        "cp", "fee", "tr", "tn", "list", "flags", "hk", "mk", "ch",
+        "cp", "fee", "ask", "tr", "tn", "list", "flags", "hk", "mk", "ch",
     ] {
         s.st.push(n.into());
     }
@@ -680,6 +685,7 @@ fn body(own_len: usize) -> Result<Vec<u8>, ScriptBuilderError> {
         ("cr", "crn"),
         ("cp", "cpn"),
         ("fee", "fee"),
+        ("ask", "askn"),
         ("tr", "trn"),
         ("tn", "tnn"),
     ] {
@@ -701,6 +707,15 @@ fn body(own_len: usize) -> Result<Vec<u8>, ScriptBuilderError> {
     finish(&mut s)?;
     s.b.add_op(OpElse)?;
     s.st = top;
+
+    // Take a listed vault: anyone, no signature (the seller is paid by the covenant's rules).
+    s.pick("path")?.num(PATH_TAKE)?.op(OpNumEqual, 2, 1, "tk")?;
+    s.op(OpIf, 1, 0, "")?;
+    let top2 = s.st.clone();
+    transfer(&mut s, own_len, true)?;
+    finish(&mut s)?;
+    s.b.add_op(OpElse)?;
+    s.st = top2;
 
     // Everything else: only the holder or the miner.
     s.pick("asig")?;
@@ -736,12 +751,29 @@ fn body(own_len: usize) -> Result<Vec<u8>, ScriptBuilderError> {
     s.b.add_op(OpElse)?;
     s.st = before;
 
+    // List (or re-price, or unlist with 0): holder only, open, no collection under way.
+    s.pick("path")?.num(PATH_LIST)?.op(OpNumEqual, 2, 1, "li")?;
+    s.op(OpIf, 1, 0, "")?;
+    let before = s.st.clone();
+    s.pick("who")?.num(WHO_HOLDER)?.verify(OpNumEqual)?;
+    s.pick("staten")?.num(STATE_OPEN)?.verify(OpNumEqual)?;
+    s.pick("trn")?.num(0)?.verify(OpNumEqual)?;
+    s.pick("r")?.num(0)?.verify(OpGreaterThanOrEqual)?;
+    s.num(0)?.op(OpTxInputAmount, 1, 1, "myamt")?;
+    expect_vault(
+        &mut s, 0, "units", "staten", "crn", "cpn", "r", "trn", "tnn", "list", "flags", "hk",
+        "myamt", own_len,
+    )?;
+    finish(&mut s)?;
+    s.b.add_op(OpElse)?;
+    s.st = before;
+
     s.pick("path")?
         .num(PATH_TRANSFER)?
         .op(OpNumEqual, 2, 1, "tr?")?;
     s.op(OpIf, 1, 0, "")?;
     let before = s.st.clone();
-    transfer(&mut s, own_len)?;
+    transfer(&mut s, own_len, false)?;
     finish(&mut s)?;
     s.b.add_op(OpElse)?;
     s.st = before;
@@ -794,7 +826,7 @@ fn body(own_len: usize) -> Result<Vec<u8>, ScriptBuilderError> {
                 push_zero_flags(&mut s, "ef")?;
                 s.num(0)?.op(OpTxInputAmount, 1, 1, "myamt")?;
                 expect_vault(
-                    &mut s, 0, "units", "ns", "R", "med", "z", "z", "el", "ef", "hk", "myamt",
+                    &mut s, 0, "units", "ns", "R", "med", "z", "z", "z", "el", "ef", "hk", "myamt",
                     own_len,
                 )?;
             }
@@ -814,7 +846,8 @@ fn body(own_len: usize) -> Result<Vec<u8>, ScriptBuilderError> {
                 push_zero_flags(&mut s, "ef")?;
                 s.num(0)?.op(OpTxInputAmount, 1, 1, "myamt")?;
                 expect_vault(
-                    &mut s, 0, "units", "z", "z", "z", "z", "z", "el", "ef", "hk", "myamt", own_len,
+                    &mut s, 0, "units", "z", "z", "z", "z", "z", "z", "el", "ef", "hk", "myamt",
+                    own_len,
                 )?;
             }
             _ => {
@@ -839,14 +872,23 @@ fn body(own_len: usize) -> Result<Vec<u8>, ScriptBuilderError> {
         s.b.add_op(OpEndIf)?;
     }
     s.b.add_op(OpEndIf)?; // transfer / priced
+    s.b.add_op(OpEndIf)?; // list / rest
     s.b.add_op(OpEndIf)?; // mutual / rest
+    s.b.add_op(OpEndIf)?; // take / rest
     s.b.add_op(OpEndIf)?; // collect / rest
     Ok(s.b.drain())
 }
 
 /// Transfer (path 4): holder only, vault open. `keys` = new holder key, `r` = units moved.
-fn transfer(s: &mut S, own_len: usize) -> Result<(), ScriptBuilderError> {
-    s.pick("who")?.num(WHO_HOLDER)?.verify(OpNumEqual)?;
+/// Transfer (path 4, holder signs) or take (path 9, anyone, vault listed): `keys` = the new
+/// holder's key, `r` = units moved. On a take the seller must be paid the asking price, at the
+/// output after the vault parts, and the units left stay listed at the same price.
+fn transfer(s: &mut S, own_len: usize, take: bool) -> Result<(), ScriptBuilderError> {
+    if take {
+        s.pick("askn")?.num(0)?.verify(OpGreaterThan)?;
+    } else {
+        s.pick("who")?.num(WHO_HOLDER)?.verify(OpNumEqual)?;
+    }
     s.pick("staten")?.num(STATE_OPEN)?.verify(OpNumEqual)?;
     // no price collection under way (a tally only exists after the term or while closing)
     s.pick("trn")?.num(0)?.verify(OpNumEqual)?;
@@ -867,8 +909,8 @@ fn transfer(s: &mut S, own_len: usize) -> Result<(), ScriptBuilderError> {
     s.num(STATE_OPEN)?;
     s.name_top("zero");
     expect_vault(
-        s, 0, "r", "zero", "zero", "zero", "zero", "zero", "list", "flags", "keys", "share",
-        own_len,
+        s, 0, "r", "zero", "zero", "zero", "zero", "zero", "zero", "list", "flags", "keys",
+        "share", own_len,
     )?;
     // the rest stays with the old holder
     s.pick("units")?.pick("r")?.op(OpSub, 2, 1, "left")?;
@@ -876,11 +918,47 @@ fn transfer(s: &mut S, own_len: usize) -> Result<(), ScriptBuilderError> {
     s.op(OpIf, 1, 0, "")?;
     s.pick("amt")?.pick("share")?.op(OpSub, 2, 1, "rest")?;
     expect_vault(
-        s, 1, "left", "zero", "zero", "zero", "zero", "zero", "list", "flags", "hk", "rest",
+        s,
+        1,
+        "left",
+        "zero",
+        "zero",
+        "zero",
+        if take { "askn" } else { "zero" },
+        "zero",
+        "zero",
+        "list",
+        "flags",
+        "hk",
+        "rest",
         own_len,
     )?;
     s.drop_named("rest")?;
     s.b.add_op(OpEndIf)?;
+    if take {
+        // pay the seller ceil(ask x units / 1000) at output 1 + (units left ? 1 : 0)
+        s.pick("askn")?
+            .pick("r")?
+            .op(OpMul, 2, 1, "px")?
+            .num(999)?
+            .op(OpAdd, 2, 1, "px")?;
+        s.num(1000)?.op(OpDiv, 2, 1, "px")?;
+        s.pick("units")?
+            .pick("r")?
+            .op(OpGreaterThan, 2, 1, "part")?
+            .num(1)?
+            .op(OpAdd, 2, 1, "pi")?;
+        s.pick("pi")?
+            .op(OpTxOutputAmount, 1, 1, "paid")?
+            .pick("px")?
+            .verify(OpGreaterThanOrEqual)?;
+        p2pk_spk_bytes(s, "hk")?;
+        s.pick("pi")?
+            .op(OpTxOutputSpk, 1, 1, "ps")?
+            .op(OpEqualVerify, 2, 0, "")?;
+        s.drop_named("pi")?;
+        s.drop_named("px")?;
+    }
     // usage fee = FEE x min(10, ceil(moved / FEE_STEP_UNITS)) / 10
     s.pick("r")?
         .num(FEE_STEP_UNITS - 1)?
@@ -952,6 +1030,7 @@ pub fn p2p_redeem(v: &P2pVault) -> Vec<u8> {
         v.close_round,
         v.close_price,
         v.fee_per_transfer,
+        v.ask,
         v.tally_round,
         v.tally.len() as i64,
     ] {
@@ -1084,9 +1163,55 @@ impl P2pVault {
             state: STATE_OPEN,
             close_round: 0,
             close_price: 0,
+            ask: 0,
             ..self.cleared()
         }
     }
+    /// The same vault listed at `ask` (0 = unlisted).
+    pub fn listed(&self, ask: i64) -> Self {
+        P2pVault {
+            ask,
+            ..self.clone()
+        }
+    }
+    /// After a take of `units`: the units left, still the seller's and still listed.
+    pub fn left_after_take(&self, units: i64) -> Self {
+        P2pVault {
+            ask: self.ask,
+            ..self.part(self.units - units, self.holder_key)
+        }
+    }
+}
+
+/// Pushes to list the vault at `ask` sompi per whole M-watt (0 unlists), signed by the holder.
+pub fn list_pushes(ask: i64, holder_sig: &[u8]) -> Vec<u8> {
+    let mut b = ScriptBuilder::new();
+    empty_entries(&mut b);
+    b.add_i64(0).unwrap();
+    b.add_data(&[]).unwrap();
+    b.add_i64(ask).unwrap();
+    b.add_data(holder_sig).unwrap();
+    b.add_i64(WHO_HOLDER).unwrap();
+    b.add_i64(PATH_LIST).unwrap();
+    b.drain()
+}
+
+/// Pushes to take `units` of a listed vault for `taker` (no signature on the vault).
+pub fn take_pushes(taker: &[u8; 32], units: i64) -> Vec<u8> {
+    let mut b = ScriptBuilder::new();
+    empty_entries(&mut b);
+    b.add_i64(0).unwrap();
+    b.add_data(taker).unwrap();
+    b.add_i64(units).unwrap();
+    b.add_data(&[]).unwrap();
+    b.add_i64(0).unwrap();
+    b.add_i64(PATH_TAKE).unwrap();
+    b.drain()
+}
+
+/// Seller's price for `units` of a vault listed at `ask` (what the covenant demands).
+pub fn take_price(ask: i64, units: i64) -> i64 {
+    (ask * units + 999) / 1000
 }
 
 /// Pushes for the mutual path: `first_sig` by `who`, `other_sig` by the other party.

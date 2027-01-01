@@ -464,6 +464,13 @@ challenge and finalize read the tally too, and finalize needs a fresh full tally
 CR + 10 min. Capturing a vault now takes a majority of the whole registry. Costs: collect 0.041
 KAS per batch, settle 0.028 KAS; all 64 nodes about 0.23 KAS per vault.
 
+On-chain order book (replaces the pool for P2P vaults): the vault header gains ASK (sompi per
+whole M-watt, 0 = not listed). Path 8 **list** (holder signs; open, no tally) sets or clears it.
+Path 9 **take** (anyone, no signature): output 0 is the taker's part (unlisted), output 1 the
+seller's remainder still listed at the same ask, then an output paying the seller at least
+ceil(ask x units / 1000), the usage fee to the miner's fee box last. Buy side = miner offers.
+No new signature checks (still 15).
+
 Build list: (1) peer-to-peer mint flow (miner co-signs through the offer's miner path; bot and
 CLI), (2) stake registry, (3) settlement from 48-of-64 node signatures with the trimmed mean,
 (4) challenge-window early close, with early close, challenge and settlement limited to the
