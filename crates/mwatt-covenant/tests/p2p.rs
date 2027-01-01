@@ -442,22 +442,65 @@ fn payout_outs(v: &P2pVault, price: i64) -> Vec<TransactionOutput> {
 fn an_unchallenged_close_pays_out_after_the_window() {
     let (_, med) = dip_reports(R_DIP);
     let v = vault().closing(R_DIP, med);
-    let t = (R_DIP + CHALLENGE_WINDOW) as u64;
+    let fin = R_DIP + CHALLENGE_WINDOW;
+    let t = fin as u64;
+    // priced fresh at exactly CR + window (a price where the holder is owed 90% of the vault,
+    // so the payout differs from the close price's)
+    let p90 = (DIP as i128 * (VAULT as i128 * 9 / 10) / owed_at(&v, DIP) as i128) as i64;
+    let (r, later) = dip_reports_at(fin, p90);
+    assert!(owed_at(&v, later) < VAULT && owed_at(&v, med) >= VAULT);
     assert_eq!(
         spend(
             &v,
-            &[],
+            &r,
             0,
             &miner(),
             WHO_MINER,
             PATH_FINALIZE,
-            payout_outs(&v, med),
+            payout_outs(&v, later),
             t
         )
         .map(|_| ()),
         Ok(())
     );
+    // the stale close price is refused now
+    assert!(spend(
+        &v,
+        &r,
+        0,
+        &miner(),
+        WHO_MINER,
+        PATH_FINALIZE,
+        payout_outs(&v, med),
+        t
+    )
+    .is_err());
     // not before the window ends
+    assert!(spend(
+        &v,
+        &r,
+        0,
+        &miner(),
+        WHO_MINER,
+        PATH_FINALIZE,
+        payout_outs(&v, later),
+        t - 1
+    )
+    .is_err());
+    // reports for any other round (a settler shopping for a price) are refused
+    let (r2, p2) = dip_reports_at(fin + 600, DIP * 5 / 4);
+    assert!(spend(
+        &v,
+        &r2,
+        0,
+        &miner(),
+        WHO_MINER,
+        PATH_FINALIZE,
+        payout_outs(&v, p2),
+        t + 600
+    )
+    .is_err());
+    // and no reports at all
     assert!(spend(
         &v,
         &[],
@@ -466,9 +509,15 @@ fn an_unchallenged_close_pays_out_after_the_window() {
         WHO_MINER,
         PATH_FINALIZE,
         payout_outs(&v, med),
-        t - 1
+        t
     )
     .is_err());
+}
+
+fn dip_reports_at(round: i64, price: i64) -> (Vec<(usize, i64, [u8; 64])>, i64) {
+    let r = reports(56, price, round);
+    let med = settle_price(&r.iter().map(|x| x.1).collect::<Vec<_>>());
+    (r, med)
 }
 
 #[test]

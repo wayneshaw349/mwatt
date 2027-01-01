@@ -19,8 +19,8 @@
 //!   mwatt-net p2p-settle <kas_usd>      after the term: 56 committee nodes sign, pay out at the median
 //!   mwatt-net p2p-close <kas_usd>       start an early close (the median must show backing <= 110%)
 //!   mwatt-net p2p-challenge <kas_usd>   cancel a started close with a newer round above 110%
-//!   mwatt-net p2p-finalize              after the 10-minute window: pay out at the close price
-//!   mwatt-net node-sign <i> [port]      run committee node i: 30-min exchange average, serves signed reports
+//!   mwatt-net p2p-finalize <kas_usd>    after the 10-minute window: pay out at a fresh committee price
+//!   mwatt-net node-sign <i> [port]      run committee node i: 5-min exchange average, serves signed reports
 //!   mwatt-net miner-bot [--local | --nodes f]  settle at term end, close at 110%, challenge, finalize
 //!   mwatt-net watch [--local | --nodes f]      the holder's watcher: same, without challenging
 //!   mwatt-net prices                    what each exchange says KAS/USDT is now
@@ -422,8 +422,8 @@ async fn p2p_act(
             (tx, Some(n), "close challenged")
         }
         Finalize => {
-            let (tx, _) = cov::build_p2p_payout(k, &v, &u, &[], keys, true)?;
-            (tx, None, "paid out at the close price")
+            let (tx, _) = cov::build_p2p_payout(k, &v, &u, reports, keys, true)?;
+            (tx, None, "paid out at the committee price after the window")
         }
     };
     let id = c
@@ -530,6 +530,14 @@ async fn bot_loop(o: &Opts, role: bots::Role) {
                 bots::Action::Close(r) | bots::Action::Challenge(r) => {
                     round_reports(o, &keys, r).await
                 }
+                bots::Action::Finalize => {
+                    round_reports(
+                        o,
+                        &keys,
+                        v.close_round + mwatt_covenant::p2p::CHALLENGE_WINDOW,
+                    )
+                    .await
+                }
                 _ => vec![],
             };
             match p2p_act(&c, &k, act, &reports, &keys).await {
@@ -541,7 +549,7 @@ async fn bot_loop(o: &Opts, role: bots::Role) {
     }
 }
 
-/// Node signer: log the 30-minute average every minute and serve signed reports on `port`.
+/// Node signer: log the 5-minute average every minute and serve signed reports on `port`.
 async fn node_loop(o: &Opts, index: usize, port: u16) {
     use std::io::{BufRead, BufReader, Write};
     use std::sync::{Arc, Mutex};
@@ -585,7 +593,7 @@ async fn node_loop(o: &Opts, index: usize, port: u16) {
         }
     });
     let c = connect(o).await;
-    println!("node {index} signing on port {port} - one sample a minute, 30-minute average. Ctrl+C stops it.");
+    println!("node {index} signing on port {port} - one sample a minute, 5-minute average. Ctrl+C stops it.");
     loop {
         let d = daa_now(&c).await;
         *now_daa.lock().unwrap() = d;
@@ -1996,8 +2004,7 @@ async fn main() {
         }
         Some("p2p-settle") | Some("p2p-close") | Some("p2p-challenge") | Some("p2p-finalize") => {
             let cmd = o.args[0].clone();
-            let usage =
-                "p2p-settle|p2p-close|p2p-challenge <kas_usd>   (p2p-finalize takes nothing)";
+            let usage = "p2p-settle|p2p-close|p2p-challenge|p2p-finalize <kas_usd>";
             let k = load_key();
             let (v, u) = load_p2p();
             let committee = load_committee();
@@ -2051,9 +2058,15 @@ async fn main() {
                     if now < v.close_round + mwatt_covenant::p2p::CHALLENGE_WINDOW {
                         die("the challenge window is still open");
                     }
-                    let (tx, _) = cov::build_p2p_payout(&k, &v, &u, &[], &keys, true)
+                    let r = cov::committee_reports(
+                        &committee,
+                        v.close_round + mwatt_covenant::p2p::CHALLENGE_WINDOW,
+                        kas_price(&o, 1, usage),
+                        mwatt_covenant::p2p::QUORUM as usize,
+                    );
+                    let (tx, _) = cov::build_p2p_payout(&k, &v, &u, &r, &keys, true)
                         .unwrap_or_else(|e| die(&e));
-                    (tx, None, "paid out at the close price")
+                    (tx, None, "paid out at the committee price after the window")
                 }
             };
             let id = c

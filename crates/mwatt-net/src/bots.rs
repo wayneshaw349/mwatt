@@ -1,7 +1,7 @@
 //! The always-running bots. Decision logic here is pure and tested; the loops in main.rs only
 //! fetch, call these, and submit.
 //!
-//! - **Node signer**: samples KAS/USDT from several exchanges every minute, keeps a 30-minute
+//! - **Node signer**: samples KAS/USDT from several exchanges every minute, keeps a 5-minute
 //!   average of the cross-exchange median, logs it by DAA score, and serves signed reports for
 //!   any past round. The same round always gets the same price (read from the log), so a node can
 //!   never sign two prices for one round.
@@ -12,8 +12,9 @@
 use mwatt_covenant::p2p::{self as p2pv, P2pVault};
 use secp256k1::{schnorr::Signature, Keypair, Message, Secp256k1, XOnlyPublicKey};
 
-/// Samples in the rolling average (one a minute -> 30 minutes).
-pub const TWAP_SAMPLES: usize = 30;
+/// Samples in the rolling average (one a minute -> 5 minutes). Short enough that a close in a
+/// fast crash is priced near the real price; the 6-source median and 2% filter resist spoofing.
+pub const TWAP_SAMPLES: usize = 5;
 /// An exchange more than 2% from the median of the others is ignored for that minute.
 pub const OUTLIER_PPM: i64 = 20_000;
 /// Fewer than this many exchanges answering -> the node skips the minute rather than guess.
@@ -54,7 +55,7 @@ pub fn sompi_per_usd(kas_usd: f64) -> i64 {
     (1e8 / kas_usd).round() as i64
 }
 
-/// Rolling 30-minute average, logged by DAA score.
+/// Rolling 5-minute average, logged by DAA score.
 #[derive(Default, Clone)]
 pub struct PriceLog {
     samples: Vec<f64>,

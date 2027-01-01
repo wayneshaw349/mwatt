@@ -426,6 +426,13 @@ the late path is a backstop only; either party can settle with 56 signatures fro
 term ends, and the miner bot and wallet watcher should do so. Liveness: settles on time with up to
 8 nodes silent, and after 24 h with up to 31 silent.
 
+Finalize re-pricing (after the full crash simulation): finalize no longer pays at the stored
+close price. It needs 56 committee reports for exactly round CR + 10 min, so the holder is paid at
+the price when the window ends, not the stale one, and nobody can choose the round. Nodes now sign
+a 5-minute average (was 30), so a close in a fast crash is priced near the real price. Simulated:
+-60% in an hour pays $89.88 (was $64.82); flash -40% that stays pays $91.69 (was $83.30); normal
+days unchanged.
+
 Build list: (1) peer-to-peer mint flow (miner co-signs through the offer's miner path; bot and
 CLI), (2) stake registry, (3) settlement from 48-of-64 node signatures with the trimmed mean,
 (4) challenge-window early close, with early close, challenge and settlement limited to the

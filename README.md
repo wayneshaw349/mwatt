@@ -131,7 +131,7 @@ mwatt-net p2p-settle 0.025                 # after the term: 48 nodes sign, paid
 
 ```
 mwatt-net prices                          # what each exchange says KAS/USDT is
-mwatt-net node-sign <0-63> [port]         # a committee node: 30-min exchange average, serves signed reports at /r/<round>
+mwatt-net node-sign <0-63> [port]         # a committee node: 5-min exchange average, serves signed reports at /r/<round>
 mwatt-net miner-bot --nodes mwatt-nodes.txt   # settle at term end, close at 110%, challenge unfair closes, finalize
 mwatt-net watch --nodes mwatt-nodes.txt       # holder's wallet watcher (same, no challenges; warns under 125%)
 ```

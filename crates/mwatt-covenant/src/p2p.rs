@@ -650,7 +650,7 @@ fn body(own_len: usize) -> Result<Vec<u8>, ScriptBuilderError> {
 
     // Which round the reports are for, and the timing rules, per path.
     // settle: R = ENDS, CLTV(ENDS). close: open, OPENED <= r < ENDS, CLTV(r). challenge: closing,
-    // r > CR, CLTV(r). finalize: closing, CLTV(CR + window), no reports.
+    // r > CR, CLTV(r). finalize: closing, R = CR + window, CLTV(R).
     s.pick("path")?
         .num(PATH_SETTLE)?
         .op(OpNumEqual, 2, 1, "c")?;
@@ -696,12 +696,12 @@ fn body(own_len: usize) -> Result<Vec<u8>, ScriptBuilderError> {
     s.st = base.clone();
     s.pick("path")?.num(PATH_FINALIZE)?.verify(OpNumEqual)?;
     s.pick("staten")?.num(STATE_CLOSING)?.verify(OpNumEqual)?;
+    // priced fresh at exactly CR + window: no stale close price, and no choosing the round
     s.pick("crn")?
         .num(CHALLENGE_WINDOW)?
         .op(OpAdd, 2, 1, "w")?
         .op(OpCheckLockTimeVerify, 1, 0, "")?;
-    s.num(0)?;
-    s.name_top("R");
+    s.pick("crn")?.num(CHALLENGE_WINDOW)?.op(OpAdd, 2, 1, "R")?;
     s.b.add_op(OpEndIf)?;
     s.b.add_op(OpEndIf)?;
     s.b.add_op(OpEndIf)?;
@@ -719,23 +719,12 @@ fn body(own_len: usize) -> Result<Vec<u8>, ScriptBuilderError> {
     s.name_top("q");
     s.b.add_op(OpEndIf)?;
 
-    // The price: the committee median for round R, or the stored closing price on finalize.
-    // The committee is the one fixed at mint (checked whenever reports are used).
-    s.pick("path")?
-        .num(PATH_FINALIZE)?
-        .op(OpNumEqual, 2, 1, "fin")?;
-    s.op(OpIf, 1, 0, "")?;
-    let base = s.st.clone();
-    s.pick("cpn")?;
-    s.name_top("med");
-    s.b.add_op(OpElse)?;
-    s.st = base.clone();
+    // The price: the committee median for round R (the committee fixed at mint).
     s.pick("keys")?
         .op(OpBlake2b, 1, 1, "h")?
         .pick("ch")?
         .op(OpEqualVerify, 2, 0, "")?;
     median_of_reports(&mut s, "R")?;
-    s.b.add_op(OpEndIf)?;
 
     // What happens with the price, per path.
     let base = s.st.clone();

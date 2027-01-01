@@ -2290,14 +2290,22 @@ pub fn build_p2p_payout(
     finalize: bool,
 ) -> Result<(Transaction, Vec<UtxoEntry>), String> {
     let who = who_of(actor, vault)?;
+    let p: Vec<i64> = reports.iter().map(|r| r.1).collect();
     let (price, path, lock) = if finalize {
+        // priced fresh by the committee at exactly CR + window
+        if (reports.len() as i64) < p2pv::QUORUM {
+            return Err(format!(
+                "only {} node reports; finalize needs {}",
+                reports.len(),
+                p2pv::QUORUM
+            ));
+        }
         (
-            vault.close_price,
+            p2pv::settle_price(&p),
             p2pv::PATH_FINALIZE,
             (vault.close_round + p2pv::CHALLENGE_WINDOW) as u64,
         )
     } else {
-        let p: Vec<i64> = reports.iter().map(|r| r.1).collect();
         if (reports.len() as i64) < p2pv::FALLBACK_QUORUM {
             return Err(format!(
                 "only {} node reports; need {} (or {} after 24 h)",
@@ -2323,7 +2331,7 @@ pub fn build_p2p_payout(
     };
     let amt = vault_utxo.1.amount;
     let owed = (p2pv::owed_at(vault, price).max(0) as u64).min(amt);
-    let reports = if finalize { vec![] } else { reports.to_vec() };
+    let reports = reports.to_vec();
     build_p2p_spend(
         actor,
         vault,
@@ -2711,8 +2719,20 @@ mod p2p_flow_tests {
         )
         .unwrap();
         assert_eq!(verify(&tx3, &e3), Ok(()));
-        let (tx4, e4) =
-            build_p2p_payout(&w.miner, &closing2, &at(&tx3, 0, None), &[], &w.keys, true).unwrap();
+        let (tx4, e4) = build_p2p_payout(
+            &w.miner,
+            &closing2,
+            &at(&tx3, 0, None),
+            &committee_reports(
+                &w.committee,
+                r3 + mwatt_covenant::p2p::CHALLENGE_WINDOW,
+                dip,
+                56,
+            ),
+            &w.keys,
+            true,
+        )
+        .unwrap();
         assert_eq!(verify(&tx4, &e4), Ok(()));
     }
 }
