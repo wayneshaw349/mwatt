@@ -14,9 +14,10 @@
 //!   lock time, CSV), the node takes the stake. A node that signed prices for a vault can't leave
 //!   before that vault (24 h at most) has settled and its prices could be checked.
 //! * **slash** (`pa sa pb sb R 2`, any state, anyone): two different prices `pa != pb` signed by
-//!   this node for the same round `R` prove it lied. Output 1 must burn at least half the stake (to
-//!   an unspendable key); the prover may take the rest. The burn means a node can't use this path to
-//!   skip its own exit delay.
+//!   this node for the same round `R` prove it lied. Output 1 must pay at least half the stake to
+//!   the **penalty address** fixed in the stake (the oracle nodes' fee box, so honest nodes share it;
+//!   or the burn key); the prover may take the rest. Because half always leaves the node, it can't
+//!   use this path to skip its own exit delay.
 
 use kaspa_consensus_core::tx::ScriptPublicKey;
 use kaspa_txscript::opcodes::codes::*;
@@ -37,7 +38,7 @@ pub const BURN_KEY: [u8; 32] = [0u8; 32];
 /// Header: 0x20 KEY32 (33 bytes) + 0x08 STATE8 (9 bytes).
 const HDR: i64 = 42;
 
-fn body(own_len: i64) -> Result<Vec<u8>, ScriptBuilderError> {
+fn body(penalty: &ScriptPublicKey, own_len: i64) -> Result<Vec<u8>, ScriptBuilderError> {
     let mut b = ScriptBuilder::new();
     // Stack at entry: args.. path KEY STATE8
     b.add_op(OpBin2Num)?; // .. path KEY state
@@ -76,19 +77,18 @@ fn body(own_len: i64) -> Result<Vec<u8>, ScriptBuilderError> {
         // pa != pb
         b.add_i64(5)?.add_op(OpPick)?.add_i64(4)?.add_op(OpPick)?;
         b.add_op(OpNumNotEqual)?.add_op(OpVerify)?;
-        // output 1 burns at least half the stake
+        // output 1 pays at least half the stake to the penalty address
         b.add_i64(1)?.add_op(OpTxOutputAmount)?;
         b.add_op(OpTxInputIndex)?
             .add_op(OpTxInputAmount)?
             .add_i64(2)?
             .add_op(OpDiv)?;
         b.add_op(OpGreaterThanOrEqual)?.add_op(OpVerify)?;
-        let mut burn = vec![0x00, 0x00, 0x20];
-        burn.extend(BURN_KEY);
-        burn.push(OpCheckSig);
+        let mut pen = penalty.version().to_be_bytes().to_vec();
+        pen.extend(penalty.script());
         b.add_i64(1)?
             .add_op(OpTxOutputSpk)?
-            .add_data(&burn)?
+            .add_data(&pen)?
             .add_op(OpEqualVerify)?;
         crate::drop_n(&mut b, 6)?;
         b.add_i64(1)?;
@@ -141,10 +141,11 @@ fn body(own_len: i64) -> Result<Vec<u8>, ScriptBuilderError> {
     Ok(b.drain())
 }
 
-pub fn stake_redeem(key: &[u8; 32], state: i64) -> Vec<u8> {
-    let mut len = HDR + body(0).unwrap().len() as i64;
+/// Stake redeem script for `key`; slashed stakes pay at least half to `penalty`.
+pub fn stake_redeem(key: &[u8; 32], state: i64, penalty: &ScriptPublicKey) -> Vec<u8> {
+    let mut len = HDR + body(penalty, 0).unwrap().len() as i64;
     loop {
-        let bd = body(len).expect("stake builds");
+        let bd = body(penalty, len).expect("stake builds");
         let n = HDR + bd.len() as i64;
         if n == len {
             let mut r = vec![0x20];
@@ -158,8 +159,8 @@ pub fn stake_redeem(key: &[u8; 32], state: i64) -> Vec<u8> {
     }
 }
 
-pub fn stake_spk(key: &[u8; 32], state: i64) -> ScriptPublicKey {
-    pay_to_script_hash_script(&stake_redeem(key, state))
+pub fn stake_spk(key: &[u8; 32], state: i64, penalty: &ScriptPublicKey) -> ScriptPublicKey {
+    pay_to_script_hash_script(&stake_redeem(key, state, penalty))
 }
 
 pub fn burn_spk() -> ScriptPublicKey {

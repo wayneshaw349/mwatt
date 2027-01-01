@@ -1,4 +1,5 @@
-//! Node stake: the node's own bond; exit waits 7 days; lying (two prices for one round) burns half.
+//! Node stake: the node's own bond; exit waits 7 days; lying (two prices for one round) sends half to
+//! the penalty address (the oracle nodes' fee box).
 
 use kaspa_consensus_core::hashing::sighash::{
     calc_schnorr_signature_hash, SigHashReusedValuesUnsync,
@@ -15,6 +16,11 @@ use mwatt_covenant::stake::*;
 use secp256k1::{Keypair, Message, Secp256k1, SecretKey};
 
 const STAKE: u64 = MIN_STAKE;
+
+/// Penalty address: the oracle nodes' fee box (any fixed script works; burn_spk() also does).
+fn nodebox() -> ScriptPublicKey {
+    p2pk_spk(&[0x7f; 32])
+}
 
 fn kp(b: u8) -> Keypair {
     Keypair::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[b; 32]).unwrap())
@@ -47,7 +53,7 @@ fn spend(
     sequence: u64,
 ) -> Result<(), String> {
     let key = x(&node());
-    let utxo = UtxoEntry::new(STAKE, stake_spk(&key, state), 0, false, None);
+    let utxo = UtxoEntry::new(STAKE, stake_spk(&key, state, &nodebox()), 0, false, None);
     let mut input = TransactionInput::new(
         TransactionOutpoint::new(Default::default(), 0),
         vec![],
@@ -78,7 +84,7 @@ fn spend(
         }
     };
     input.signature_script =
-        pay_to_script_hash_signature_script(stake_redeem(&key, state), pushes).unwrap();
+        pay_to_script_hash_signature_script(stake_redeem(&key, state, &nodebox()), pushes).unwrap();
     let tx = Transaction::new(
         1,
         vec![input.clone()],
@@ -109,7 +115,7 @@ fn to(spk: ScriptPublicKey, v: u64) -> TransactionOutput {
 
 #[test]
 fn node_starts_to_exit() {
-    let out = vec![to(stake_spk(&x(&node()), STATE_EXITING), STAKE)];
+    let out = vec![to(stake_spk(&x(&node()), STATE_EXITING, &nodebox()), STAKE)];
     assert_eq!(
         spend(STATE_ACTIVE, Push::Signed(exit_pushes, node()), out, 0),
         Ok(())
@@ -118,14 +124,14 @@ fn node_starts_to_exit() {
 
 #[test]
 fn only_the_node_can_start_its_exit() {
-    let out = vec![to(stake_spk(&x(&node()), STATE_EXITING), STAKE)];
+    let out = vec![to(stake_spk(&x(&node()), STATE_EXITING, &nodebox()), STAKE)];
     assert!(spend(STATE_ACTIVE, Push::Signed(exit_pushes, other()), out, 0).is_err());
 }
 
 #[test]
 fn exit_must_keep_the_whole_stake_in_place() {
     let out = vec![
-        to(stake_spk(&x(&node()), STATE_EXITING), STAKE - 1),
+        to(stake_spk(&x(&node()), STATE_EXITING, &nodebox()), STAKE - 1),
         to(p2pk_spk(&x(&node())), 1),
     ];
     assert!(spend(STATE_ACTIVE, Push::Signed(exit_pushes, node()), out, 0).is_err());
@@ -167,12 +173,12 @@ fn withdraw_waits_seven_days() {
 }
 
 #[test]
-fn two_prices_for_one_round_burn_half() {
+fn two_prices_for_one_round_send_half_to_the_honest_nodes() {
     let (r, pa, pb) = (864_000, 4_300_000_000, 4_400_000_000);
     let p = slash_pushes(pa, &nsig(&node(), r, pa), pb, &nsig(&node(), r, pb), r);
     let out = vec![
         to(p2pk_spk(&x(&other())), STAKE / 2),
-        to(burn_spk(), STAKE / 2),
+        to(nodebox(), STAKE / 2),
     ];
     assert_eq!(
         spend(STATE_ACTIVE, Push::Raw(p.clone()), out.clone(), 0),
@@ -187,7 +193,7 @@ fn slash_needs_two_different_prices_from_this_node() {
     let (r, pa, pb) = (864_000, 4_300_000_000, 4_400_000_000);
     let out = vec![
         to(p2pk_spk(&x(&other())), STAKE / 2),
-        to(burn_spk(), STAKE / 2),
+        to(nodebox(), STAKE / 2),
     ];
     // same price twice: no lie
     let same = slash_pushes(pa, &nsig(&node(), r, pa), pa, &nsig(&node(), r, pa), r);
@@ -201,17 +207,28 @@ fn slash_needs_two_different_prices_from_this_node() {
 }
 
 #[test]
-fn slash_must_burn_at_least_half() {
+fn slash_must_pay_the_nodes_at_least_half() {
     let (r, pa, pb) = (864_000, 4_300_000_000, 4_400_000_000);
     let p = slash_pushes(pa, &nsig(&node(), r, pa), pb, &nsig(&node(), r, pb), r);
     let out = vec![
         to(p2pk_spk(&x(&other())), STAKE / 2 + 1),
-        to(burn_spk(), STAKE / 2 - 1),
+        to(nodebox(), STAKE / 2 - 1),
     ];
     assert!(spend(STATE_ACTIVE, Push::Raw(p.clone()), out, 0).is_err());
     let out = vec![
         to(p2pk_spk(&x(&other())), STAKE / 2),
         to(p2pk_spk(&x(&node())), STAKE / 2),
+    ];
+    assert!(spend(STATE_ACTIVE, Push::Raw(p), out, 0).is_err());
+}
+
+#[test]
+fn penalty_cannot_be_redirected_to_the_burn_key_or_anyone_else() {
+    let (r, pa, pb) = (864_000, 4_300_000_000, 4_400_000_000);
+    let p = slash_pushes(pa, &nsig(&node(), r, pa), pb, &nsig(&node(), r, pb), r);
+    let out = vec![
+        to(p2pk_spk(&x(&other())), STAKE / 2),
+        to(burn_spk(), STAKE / 2),
     ];
     assert!(spend(STATE_ACTIVE, Push::Raw(p), out, 0).is_err());
 }

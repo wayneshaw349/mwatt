@@ -383,8 +383,9 @@ Built: **node stake** (`mwatt-covenant::stake`, tests/stake.rs, 8 tests). No sha
 the registry is every UTXO with the stake code, one per node, holding at least 50,000 KAS. The
 node starts its own stake by sending to its stake address; nothing to twin. Exit: the node signs,
 the stake moves to an exiting state; withdraw only once that UTXO is 7 days old (CSV). Slash:
-anyone with two different prices the node signed for one round burns at least half the stake
-and may take the rest (the burn stops a node using it to skip its exit delay). Wallets and miner
+anyone with two different prices the node signed for one round sends at least half the stake to
+the penalty address fixed in the stake (the oracle nodes' fee box, shared by the honest nodes) and
+may take the rest (half always leaving stops a node using it to skip its exit delay). Wallets and miner
 bots read the live stakes when they agree a vault's 64-node committee at mint.
 
 Build list: (1) peer-to-peer mint flow (miner co-signs through the offer's miner path; bot and
