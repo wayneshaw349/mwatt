@@ -331,6 +331,37 @@ commit-reveal (so late submitters can't copy the middle), paying the nodes in th
 node fee box at close, reading `PLAST` from offers and vaults in place of the beacon, a launcher
 that checks the collector's genesis creates exactly one collector, and a stale switch.
 
+## 11j. Peer-to-peer design (target; replaces the shared beacon)
+
+Chosen after review (two questions: a twin beacon at genesis, and minting at a stale price for a
+term that already ended). Both come from one shared price UTXO, so the design removes it.
+
+| Moment | Price | Shared UTXO |
+| --- | --- | --- |
+| Start | User proposes the KAS price; a miner or his bot co-signs the mint only if it is within 1% of his own price. No match: the request expires. The bot refreshes its offer UTXO every minute or so, which voids old signatures. | none |
+| 110% early close | Node signatures for round r showing backing <= 110% move the vault to *closing*. For a challenge window (about 10 minutes, CLTV) anyone may cancel it with 48-of-64 signatures for a newer round above 110%; otherwise it pays out at round r's price, holders first. | none |
+| End (18 or 24 h) | At least 48 of the round's 64 node signatures for the round the term ends in; the covenant drops 12.5% each side and averages the rest. A price signed for an exact round is harmless to replay. | none |
+
+Nodes: registered in a registry covenant with a 50,000 KAS refundable stake (raised as volume
+grows), 64 per round (random committee when more join). Each node signs one price per round: its
+own 30-minute average over several exchanges, bound to the round number. Signatures are messages,
+not transactions. Outliers and no-shows lose part of the stake; nodes in the middle are paid from
+the 8% node share.
+
+Costs (KAS $0.03; 100 sompi/gram + 10%; one signature check ~1,000 mass):
+
+| Who | What | Cost |
+| --- | --- | --- |
+| Node | Join / leave the registry | one small transaction each, about 0.01-0.02 KAS |
+| Node | Signing each round | no transaction; a server or an existing Kaspa node |
+| Settler (paid from the vault) | Settlement checking 48 signatures | about 0.05 KAS (~$0.0016) |
+| Challenger (miner bot) | Cancelling a stale early close | about 0.05 KAS |
+
+One transaction fits roughly 90 signature checks, so a settlement checks one round (48 of 64).
+
+Status: round collector (11i) built; the peer-to-peer mint, registry, signature settlement with
+trimmed mean, and challenge-window early close are to be built.
+
 ## 12. kWh price proof (v0, `mwatt-zk`) - research demo, do not deploy
 
 On 6 December 2026 the Ethereum Foundation advised that BN254 should be treated as insecure, and
