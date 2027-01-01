@@ -418,8 +418,71 @@ pub fn build_nodebox_create(
     utxos: &[Utxo],
     oracle_keys: &[[u8; 32]],
 ) -> Result<(Transaction, Vec<UtxoEntry>), String> {
+    build_box_create(
+        k,
+        utxos,
+        mwatt_covenant::nodebox::nodebox_spk(oracle_keys, ORACLE_THRESHOLD),
+    )
+}
+
+/// Open the registry fee box (nodes' 8%, paid out equally to every registered node).
+pub fn build_regbox_create(
+    k: &Keypair,
+    utxos: &[Utxo],
+    registry_hash: &[u8; 32],
+) -> Result<(Transaction, Vec<UtxoEntry>), String> {
+    build_box_create(k, utxos, mwatt_covenant::regbox::regbox_spk(registry_hash))
+}
+
+/// Pay the registry fee box out: each of the 64 registry keys gets an equal share (at least
+/// 10 KAS), the box keeps 1 KAS, the network fee comes from the box. Anyone can send it.
+pub fn build_regbox_payout(
+    box_utxo: &Utxo,
+    keys: &[[u8; 32]],
+    registry_hash: &[u8; 32],
+) -> Result<(Transaction, Vec<UtxoEntry>), String> {
+    use mwatt_covenant::regbox as rb;
+    let amt = box_utxo.1.amount as i64;
+    let share = rb::share_of(amt).ok_or("the box can't pay every node 10 KAS yet")?;
+    let sig = pay_to_script_hash_signature_script(
+        rb::regbox_redeem(registry_hash),
+        rb::payout_pushes(keys),
+    )
+    .unwrap();
+    let mut outputs: Vec<TransactionOutput> = keys
+        .iter()
+        .map(|k| TransactionOutput::new(share as u64, p2pv::p2pk_spk(k)))
+        .collect();
+    let keep = amt - share * keys.len() as i64 - rb::FEE_MAX;
+    outputs.push(TransactionOutput::new(
+        keep as u64,
+        box_utxo.1.script_public_key.clone(),
+    ));
+    let input = TransactionInput::new_with_compute_budget(
+        box_utxo.0,
+        sig.clone(),
+        0,
+        exec::budget(&sig) + 15,
+    );
+    let mut tx = Transaction::new(
+        TX_VERSION_TOCCATA,
+        vec![input],
+        outputs,
+        0,
+        SUBNETWORK_ID_NATIVE,
+        0,
+        vec![],
+    );
+    tx.finalize();
+    Ok((tx, vec![box_utxo.1.clone()]))
+}
+
+fn build_box_create(
+    k: &Keypair,
+    utxos: &[Utxo],
+    spk: kaspa_consensus_core::tx::ScriptPublicKey,
+) -> Result<(Transaction, Vec<UtxoEntry>), String> {
     let me = pay_to_address_script(&address_of(k));
-    let spk = mwatt_covenant::nodebox::nodebox_spk(oracle_keys, ORACLE_THRESHOLD);
     with_fee(|fee| {
         let (picked, total) = pick(utxos, FEEBOX_START + fee)?;
         let inputs: Vec<TransactionInput> = picked
@@ -770,12 +833,10 @@ pub fn build_p2p_mint(
     let user_pays = (plan.owed + term_fee + SETTLE_SHARE) as u64;
     let redeem =
         mwatt_covenant::offer::offer_redeem(quote_ppm, &xonly(miner), offer_terms, redeem_len());
+    // the nodes' 8% goes to the registry fee box (paid out equally to every registered node)
     let nb_sig = pay_to_script_hash_signature_script(
-        mwatt_covenant::nodebox::nodebox_redeem(
-            &offer_terms.oracle_keys,
-            offer_terms.oracle_threshold,
-        ),
-        mwatt_covenant::nodebox::deposit_pushes(),
+        mwatt_covenant::regbox::regbox_redeem(&vault.committee_hash),
+        mwatt_covenant::regbox::deposit_pushes(),
     )
     .unwrap();
     let (tx, entries) = with_fee(|fee| {
@@ -1751,7 +1812,7 @@ mod lifecycle_tests {
             TransactionOutpoint::new(Hash::from_bytes([4; 32]), 0),
             UtxoEntry::new(
                 2 * KAS,
-                mwatt_covenant::nodebox::nodebox_spk(&oracles, 3),
+                mwatt_covenant::regbox::regbox_spk(&committee_hash(&committee)),
                 5,
                 false,
                 None,
@@ -2896,7 +2957,7 @@ mod p2p_flow_tests {
             TransactionOutpoint::new(Hash::from_bytes([4; 32]), 0),
             UtxoEntry::new(
                 2 * 100_000_000,
-                mwatt_covenant::nodebox::nodebox_spk(&oracles, 3),
+                mwatt_covenant::regbox::regbox_spk(&committee_hash(&keys)),
                 5,
                 false,
                 None,
@@ -3206,6 +3267,41 @@ mod p2p_flow_tests {
             let (stx, se) = build_p2p_payout(who, &v, &u, false).unwrap();
             assert_eq!(verify(&stx, &se), Ok(()));
         }
+    }
+
+    #[test]
+    fn registry_box_pays_every_node_equally_with_no_keys() {
+        let w = minted();
+        let rh = w.vault.committee_hash;
+        let spk = mwatt_covenant::regbox::regbox_spk(&rh);
+        let full = (
+            TransactionOutpoint::new(Hash::from_bytes([77; 32]), 0),
+            UtxoEntry::new(70_000_000_000, spk.clone(), 5, false, None),
+        );
+        let (tx, e) = build_regbox_payout(&full, &w.keys, &rh).unwrap();
+        assert_eq!(verify(&tx, &e), Ok(()));
+        assert_eq!(tx.outputs.len(), 65);
+        assert!(required_fee(&tx, &e).unwrap() <= mwatt_covenant::regbox::FEE_MAX as u64);
+        // shortchanging one node, paying a stranger, or the wrong registry: refused
+        let mut t2 = tx.clone();
+        t2.outputs[5] = TransactionOutput::new(
+            t2.outputs[5].value - 1,
+            t2.outputs[5].script_public_key.clone(),
+        );
+        assert!(verify(&t2, &e).is_err());
+        let mut t3 = tx.clone();
+        t3.outputs[9] = TransactionOutput::new(
+            t3.outputs[9].value,
+            mwatt_covenant::p2p::p2pk_spk(&xonly(&w.friend)),
+        );
+        assert!(verify(&t3, &e).is_err());
+        let mut wrong = w.keys.clone();
+        wrong[0] = xonly(&w.friend);
+        let (t4, e4) = build_regbox_payout(&full, &wrong, &rh).unwrap();
+        assert!(verify(&t4, &e4).is_err());
+        // too little in the box for 10 KAS each
+        let thin = (full.0, UtxoEntry::new(60_000_000_000, spk, 5, false, None));
+        assert!(build_regbox_payout(&thin, &w.keys, &rh).is_err());
     }
 
     /// Collect `n` node prices for `round` into the vault in batches of 13 (each batch verified).

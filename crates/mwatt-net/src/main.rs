@@ -24,6 +24,8 @@
 //!   mwatt-net p2p-receive <file>        load a vault sent to you (or what is left of your listing)
 //!   mwatt-net book-serve [port]        run an order-book indexer (in memory, checks every listing on chain)
 //!   mwatt-net book <url> | book-post <url> | book-take <url> <mwatt>   read it, post your listing, pick the cheapest
+//!   mwatt-net regbox-create | regbox-pay  the nodes' fee box (equal payout to every registered node)
+//!   mwatt-net p2p-vaults | p2p-use <n>  all vaults in this folder with one total; pick the active one
 //!   mwatt-net p2p-settle <kas_usd>      after the term: 11 of the vault's 13 nodes sign, pay out at the median
 //!   mwatt-net p2p-close <kas_usd>       start an early close (the median must show backing <= 110%)
 //!   mwatt-net p2p-challenge <kas_usd>   cancel a started close with a newer round above 110%
@@ -346,7 +348,120 @@ fn kas_price(o: &Opts, i: usize, usage: &str) -> i64 {
     (1e8 / usd).round() as i64 // sompi per USD
 }
 
+/// Make a vault this folder's active one AND record it in the wallet list (one line per vault).
 fn save_p2p(v: &mwatt_covenant::p2p::P2pVault, tx: kaspa_hashes::Hash, index: u32, kas: u64) {
+    write_active(v, tx, index, kas);
+    wallet_upsert(v, tx, index, kas);
+}
+
+const WALLET_FILE: &str = "mwatt-vaults.txt";
+
+fn tally_text(v: &mwatt_covenant::p2p::P2pVault) -> String {
+    if v.tally.is_empty() {
+        "-".into()
+    } else {
+        v.tally
+            .iter()
+            .map(|(i, p)| format!("{i}:{p}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+/// `<vault file fields (15)> <tally round> <tally>` per vault.
+fn wallet_line(
+    v: &mwatt_covenant::p2p::P2pVault,
+    tx: kaspa_hashes::Hash,
+    index: u32,
+    kas: u64,
+) -> String {
+    format!(
+        "{} {} {}",
+        vault_file(tx, index, kas, v).trim(),
+        v.tally_round,
+        tally_text(v)
+    )
+}
+fn wallet_parse(line: &str) -> Option<(mwatt_covenant::p2p::P2pVault, cov::Utxo)> {
+    let f: Vec<&str> = line.split_whitespace().collect();
+    if f.len() != 17 {
+        return None;
+    }
+    let mut v = vault_from(&f[4..15]);
+    v.ask = f[3].parse().ok()?;
+    v.tally_round = f[15].parse().ok()?;
+    if f[16] != "-" {
+        for t in f[16].split(',') {
+            let (i, p) = t.split_once(':')?;
+            v.tally.push((i.parse().ok()?, p.parse().ok()?));
+        }
+    }
+    let u = (
+        TransactionOutpoint::new(hash_of(f[0]), f[1].parse().ok()?),
+        UtxoEntry::new(
+            f[2].parse().ok()?,
+            mwatt_covenant::p2p::p2p_spk(&v),
+            0,
+            false,
+            None,
+        ),
+    );
+    Some((v, u))
+}
+fn wallet_read() -> Vec<String> {
+    fs::read_to_string(WALLET_FILE)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| wallet_parse(l).is_some())
+        .map(String::from)
+        .collect()
+}
+fn wallet_upsert(v: &mwatt_covenant::p2p::P2pVault, tx: kaspa_hashes::Hash, index: u32, kas: u64) {
+    let key = format!("{} {index} ", hex::encode(tx.as_bytes()));
+    let mut lines: Vec<String> = wallet_read()
+        .into_iter()
+        .filter(|l| !l.starts_with(&key))
+        .collect();
+    lines.push(wallet_line(v, tx, index, kas));
+    let _ = fs::write(WALLET_FILE, lines.join("\n") + "\n");
+}
+/// Keep only vaults still unspent on chain (settled, sent, sold or moved ones drop out).
+async fn wallet_live(
+    c: &KaspaRpcClient,
+    o: &Opts,
+) -> Vec<(mwatt_covenant::p2p::P2pVault, cov::Utxo)> {
+    let prefix = if o.net == 10 || o.net == 12 {
+        Prefix::Testnet
+    } else {
+        Prefix::Mainnet
+    };
+    let mut keep = vec![];
+    let mut live = vec![];
+    for l in wallet_read() {
+        let Some((v, u)) = wallet_parse(&l) else {
+            continue;
+        };
+        let a = Address::new(
+            prefix,
+            Version::ScriptHash,
+            &u.1.script_public_key.script()[2..34],
+        );
+        if utxos_of(c, &a)
+            .await
+            .iter()
+            .any(|x| x.0 == u.0 && x.1.amount == u.1.amount)
+        {
+            keep.push(l);
+            live.push((v, u));
+        }
+    }
+    let _ = fs::write(
+        WALLET_FILE,
+        keep.join("\n") + if keep.is_empty() { "" } else { "\n" },
+    );
+    live
+}
+
+fn write_active(v: &mwatt_covenant::p2p::P2pVault, tx: kaspa_hashes::Hash, index: u32, kas: u64) {
     let tally = v
         .tally
         .iter()
@@ -600,9 +715,6 @@ fn committee_keys(o: &Opts) -> Vec<[u8; 32]> {
 
 async fn bot_loop(o: &Opts, role: bots::Role) {
     let k = load_key();
-    if state_get("p2p_tx").is_none_or(|t| t.is_empty()) {
-        die("no open vault in this folder - mint one first");
-    }
     let keys = committee_keys(o);
     let c = connect(o).await;
     let who = if role == bots::Role::Miner {
@@ -610,14 +722,14 @@ async fn bot_loop(o: &Opts, role: bots::Role) {
     } else {
         "wallet watcher"
     };
-    println!("{who} running - checks every 10 s. Ctrl+C stops it.");
+    println!("{who} running over every vault in this folder - checks every 10 s. Ctrl+C stops it.");
     let mut last: Option<(i64, i64)> = None;
     loop {
-        if state_get("p2p_tx").is_none_or(|t| t.is_empty()) {
-            println!("no open vault in this folder - {who} stopping");
+        let vaults = wallet_live(&c, o).await;
+        if vaults.is_empty() {
+            println!("no open vaults in this folder - {who} stopping");
             return;
         }
-        let (v, u) = load_p2p();
         let now = daa_now(&c).await;
         // the newest round the nodes have had a full minute to sign
         let round = now / ROUND_DAA * ROUND_DAA - ROUND_DAA;
@@ -626,17 +738,30 @@ async fn bot_loop(o: &Opts, role: bots::Role) {
             if r.len() as i64 >= mwatt_covenant::p2p::QUORUM {
                 let med =
                     mwatt_covenant::p2p::settle_price(&r.iter().map(|x| x.1).collect::<Vec<_>>());
-                let pct = bots::backing_pct(&v, u.1.amount, med);
-                if pct < 125.0 {
-                    println!(
-                        "warning: backing {pct:.0}% of what holders are owed (early close at 110%)"
-                    );
-                }
                 last = Some((round, med));
             }
         }
-        let act = bots::decide(&v, u.1.amount, now, last, role);
-        if act != bots::Action::Wait {
+        for (v, u) in vaults {
+            // a folder's miner bot acts on vaults it backs; the watcher on vaults it holds
+            let me = cov::xonly(&k);
+            let mine = match role {
+                bots::Role::Miner => v.miner_key == me,
+                bots::Role::Holder => v.holder_key == me,
+            };
+            if !mine {
+                continue;
+            }
+            write_active(&v, u.0.transaction_id, u.0.index, u.1.amount);
+            if let Some((_, med)) = last {
+                let pct = bots::backing_pct(&v, u.1.amount, med);
+                if pct < 125.0 {
+                    println!("warning: vault {}: backing {pct:.0}% of what holders are owed (early close at 110%)", &u.0.transaction_id.to_string()[..8]);
+                }
+            }
+            let act = bots::decide(&v, u.1.amount, now, last, role);
+            if act == bots::Action::Wait {
+                continue;
+            }
             let r = match act {
                 bots::Action::Settle => v.ends_at,
                 bots::Action::Close(r) | bots::Action::Challenge(r) => r,
@@ -644,8 +769,11 @@ async fn bot_loop(o: &Opts, role: bots::Role) {
             };
             let reports = round_reports(o, &keys, r).await;
             match p2p_act(&c, &k, act, &reports, &keys).await {
-                Ok(m) => println!("{m}"),
-                Err(e) => println!("{act:?} not done yet: {e}"),
+                Ok(m) => println!("vault {}: {m}", &u.0.transaction_id.to_string()[..8]),
+                Err(e) => println!(
+                    "vault {}: {act:?} not done yet: {e}",
+                    &u.0.transaction_id.to_string()[..8]
+                ),
             }
         }
         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
@@ -2157,6 +2285,61 @@ async fn main() {
                 println!("{n:8} {p}");
             }
         }
+        Some("regbox-create") => {
+            // open the registry fee box: the nodes' 8%, paid out equally to every registered node
+            let k = load_key();
+            let reg: Vec<[u8; 32]> = load_committee().iter().map(cov::xonly).collect();
+            let c = connect(&o).await;
+            let u = utxos_of(&c, &address_of(&k)).await;
+            let (tx, _) =
+                cov::build_regbox_create(&k, &u, &mwatt_covenant::p2p::committee_hash(&reg))
+                    .unwrap_or_else(|e| die(&e));
+            let id = c
+                .submit_transaction(RpcTransaction::from(&tx), false)
+                .await
+                .unwrap_or_else(|e| die(&format!("node refused: {e}")));
+            state_set(&[
+                ("regbox_tx", hex::encode(id.as_bytes())),
+                ("regbox_index", "0".into()),
+                ("regbox_kas", tx.outputs[0].value.to_string()),
+            ]);
+            println!("registry fee box created - tx {id}");
+        }
+        Some("regbox-pay") => {
+            // anyone: pay the registry box out to all 64 registered nodes (needs 10 KAS each)
+            let reg: Vec<[u8; 32]> = load_committee().iter().map(cov::xonly).collect();
+            let rh = mwatt_covenant::p2p::committee_hash(&reg);
+            let bx = (
+                TransactionOutpoint::new(
+                    hash_of(&need("regbox_tx")),
+                    need("regbox_index").parse().unwrap(),
+                ),
+                UtxoEntry::new(
+                    need("regbox_kas").parse().unwrap(),
+                    mwatt_covenant::regbox::regbox_spk(&rh),
+                    0,
+                    false,
+                    None,
+                ),
+            );
+            let (tx, _) = cov::build_regbox_payout(&bx, &reg, &rh).unwrap_or_else(|e| die(&e));
+            let c = connect(&o).await;
+            let id = c
+                .submit_transaction(RpcTransaction::from(&tx), false)
+                .await
+                .unwrap_or_else(|e| die(&format!("node refused: {e}")));
+            let last = tx.outputs.len() - 1;
+            state_set(&[
+                ("regbox_tx", hex::encode(id.as_bytes())),
+                ("regbox_index", last.to_string()),
+                ("regbox_kas", tx.outputs[last].value.to_string()),
+            ]);
+            println!(
+                "paid {:.4} KAS to each of {} nodes - tx {id}",
+                tx.outputs[0].value as f64 / 1e8,
+                last
+            );
+        }
         Some("p2p-mint") => {
             let usage = "p2p-mint <mwatt> <kwh_usd> <kas_usd> [--miner-price <kas_usd>]";
             let mwatt = f64_arg(&o, 1, usage);
@@ -2194,14 +2377,15 @@ async fn main() {
                     None,
                 ),
             );
+            let reg_hash = mwatt_covenant::p2p::committee_hash(&committee);
             let node_box = (
                 TransactionOutpoint::new(
-                    hash_of(&need("nodebox_tx")),
-                    need("nodebox_index").parse().unwrap(),
+                    hash_of(&need("regbox_tx")),
+                    need("regbox_index").parse().unwrap(),
                 ),
                 UtxoEntry::new(
-                    need("nodebox_kas").parse().unwrap(),
-                    mwatt_covenant::nodebox::nodebox_spk(&keys, cov::ORACLE_THRESHOLD),
+                    need("regbox_kas").parse().unwrap(),
+                    mwatt_covenant::regbox::regbox_spk(&reg_hash),
                     0,
                     false,
                     None,
@@ -2240,9 +2424,9 @@ async fn main() {
                 ("offer_tx", hex::encode(id.as_bytes())),
                 ("offer_index", "1".into()),
                 ("offer_kas", tx.outputs[1].value.to_string()),
-                ("nodebox_tx", hex::encode(id.as_bytes())),
-                ("nodebox_index", nb.to_string()),
-                ("nodebox_kas", tx.outputs[nb].value.to_string()),
+                ("regbox_tx", hex::encode(id.as_bytes())),
+                ("regbox_index", nb.to_string()),
+                ("regbox_kas", tx.outputs[nb].value.to_string()),
             ]);
             println!(
                 "minted {mwatt} M-watt peer to peer at KAS ${:.5} (miner bot agreed): owed {:.4} KAS, miner locked {:.4}, vault {:.4} KAS, term ends at DAA {ends} - tx {id}",
@@ -2307,6 +2491,10 @@ async fn main() {
                 ("feebox_index", last.to_string()),
                 ("feebox_kas", tx.outputs[last].value.to_string()),
             ]);
+            if _theirs.miner_key == cov::xonly(&k) {
+                // this folder backs it too: its miner bot can settle it
+                wallet_upsert(&_theirs, id, 0, tx.outputs[0].value);
+            }
             fs::write(
                 RECEIPT_FILE,
                 vault_file(id, 0, tx.outputs[0].value, &_theirs),
@@ -2547,6 +2735,63 @@ async fn main() {
             fs::write(LISTING_FILE, line + "\n").unwrap_or_else(|e| die(&format!("{e}")));
             println!("cheapest live listing saved to {LISTING_FILE}; now run `p2p-take {LISTING_FILE} {}`", units as f64 / 1000.0);
         }
+        Some("p2p-vaults") => {
+            // every vault this folder holds or backs, still live on chain, with one total
+            let k = load_key();
+            let c = connect(&o).await;
+            let me = cov::xonly(&k);
+            let (mut held, mut n) = (0i64, 0);
+            for (i, (v, u)) in wallet_live(&c, &o).await.iter().enumerate() {
+                let role = if v.holder_key == me {
+                    "held"
+                } else if v.miner_key == me {
+                    "backed"
+                } else {
+                    "other"
+                };
+                if v.holder_key == me {
+                    held += v.units;
+                    n += 1;
+                }
+                let ask = if v.ask > 0 {
+                    format!("  listed at {:.4} KAS", v.ask as f64 / 1e8)
+                } else {
+                    String::new()
+                };
+                println!(
+                    "{i:>2}  {role:6}  {:>9.3} M-watt  {:>10.4} KAS  ends DAA {}  {}:{}{ask}",
+                    v.units as f64 / 1000.0,
+                    u.1.amount as f64 / 1e8,
+                    v.ends_at,
+                    &u.0.transaction_id.to_string()[..12],
+                    u.0.index
+                );
+            }
+            println!(
+                "total held: {:.3} M-watt in {n} vaults",
+                held as f64 / 1000.0
+            );
+        }
+        Some("p2p-use") => {
+            // make vault <n> (from p2p-vaults) the active one for send, list, settle
+            let i: usize = o
+                .args
+                .get(1)
+                .and_then(|x| x.parse().ok())
+                .unwrap_or_else(|| die("p2p-use <n from p2p-vaults>"));
+            let c = connect(&o).await;
+            let live = wallet_live(&c, &o).await;
+            let (v, u) = live
+                .get(i)
+                .unwrap_or_else(|| die("no vault with that number"));
+            write_active(v, u.0.transaction_id, u.0.index, u.1.amount);
+            println!(
+                "active vault: {:.3} M-watt {}:{}",
+                v.units as f64 / 1000.0,
+                u.0.transaction_id,
+                u.0.index
+            );
+        }
         Some("p2p-list") | Some("p2p-unlist") => {
             // holder: put the vault up for sale on chain at a price per M-watt (or take it down)
             let ask = if o.args[0] == "p2p-unlist" {
@@ -2777,5 +3022,45 @@ mod mass_tests {
         let to = Address::new(Prefix::Testnet, Version::PubKey, &[9u8; 32]);
         assert!(build_send(&k, &utxos, &to, 1_000, 0).is_err());
         assert!(build_send(&k, &utxos, &to, 2 * SOMPI, 0).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod wallet_tests {
+    use super::*;
+
+    #[test]
+    fn a_wallet_line_round_trips_with_its_tally_and_ask() {
+        let v = mwatt_covenant::p2p::P2pVault {
+            units: 250_000,
+            kwh_micro_usd: 45_000,
+            ends_at: 900_000,
+            opened_at: 36_000,
+            fee_per_transfer: 5_500_000,
+            holder_key: [1; 32],
+            miner_key: [2; 32],
+            committee_hash: [3; 32],
+            ask: 30_000_000,
+            tally_round: 900_000,
+            tally: vec![(4, 4_000_000_000), (9, 4_100_000_000)],
+            ..Default::default()
+        };
+        let id = kaspa_hashes::Hash::from_bytes([7; 32]);
+        let line = wallet_line(&v, id, 1, 782_000_000);
+        let (back, u) = wallet_parse(&line).unwrap();
+        assert_eq!(back, v);
+        assert_eq!((u.0.index, u.1.amount), (1, 782_000_000));
+        assert_eq!(u.1.script_public_key, mwatt_covenant::p2p::p2p_spk(&v));
+        let empty = mwatt_covenant::p2p::P2pVault {
+            tally: vec![],
+            tally_round: 0,
+            ask: 0,
+            ..v
+        };
+        assert_eq!(
+            wallet_parse(&wallet_line(&empty, id, 0, 1)).unwrap().0,
+            empty
+        );
+        assert!(wallet_parse("junk line").is_none());
     }
 }
