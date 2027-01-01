@@ -323,15 +323,47 @@ fn median_of_reports(s: &mut S, r_name: &str) -> Result<(), ScriptBuilderError> 
     Ok(())
 }
 
-/// owed = (price / 1000) * (units * kwh / 1000) / 1000, pushed as `out`.
+/// owed = (price / 1000) * (units * kwh / 1000) / 1000, capped at the vault's KAS, pushed as
+/// `out`. Computed so it can't overflow 64 bits: if the price is so high that owed would exceed the
+/// vault, the answer is simply the vault (a collapse can never make a vault impossible to spend).
 fn push_owed(s: &mut S, price_name: &str, out: &str) -> Result<(), ScriptBuilderError> {
-    s.pick(price_name)?.num(1000)?.op(OpDiv, 2, 1, "o")?;
+    s.num(0)?.op(OpTxInputAmount, 1, 1, "cap")?;
     s.pick("units")?
         .pick("kwh")?
         .op(OpMul, 2, 1, "uk")?
         .num(1000)?
         .op(OpDiv, 2, 1, "uk")?;
-    s.op(OpMul, 2, 1, "o")?.num(1000)?.op(OpDiv, 2, 1, out)?;
+    s.pick(price_name)?.num(1000)?.op(OpDiv, 2, 1, "p1")?;
+    // big = uk > 0 and p1 > cap * 1000 / uk
+    s.pick("uk")?.num(0)?.op(OpGreaterThan, 2, 1, "ukpos")?;
+    s.op(OpIf, 1, 0, "")?;
+    s.pick("p1")?
+        .pick("cap")?
+        .num(1000)?
+        .op(OpMul, 2, 1, "c")?
+        .pick("uk")?
+        .op(OpDiv, 2, 1, "c")?;
+    s.op(OpGreaterThan, 2, 1, "big")?;
+    s.b.add_op(OpElse)?;
+    s.st.pop();
+    s.num(0)?;
+    s.name_top("big");
+    s.b.add_op(OpEndIf)?;
+    s.op(OpIf, 1, 0, "")?;
+    s.pick("cap")?;
+    s.name_top(out);
+    s.b.add_op(OpElse)?;
+    s.st.pop();
+    s.pick("p1")?
+        .pick("uk")?
+        .op(OpMul, 2, 1, "o")?
+        .num(1000)?
+        .op(OpDiv, 2, 1, "o")?;
+    s.pick("cap")?.op(OpMin, 2, 1, out)?;
+    s.b.add_op(OpEndIf)?;
+    for n in ["p1", "uk", "cap"] {
+        s.drop_named(n)?;
+    }
     Ok(())
 }
 

@@ -407,6 +407,15 @@ KAS, output 1 the rest for the old holder; the usage fee (fixed at mint in sompi
 output). The vault header now carries units, the kWh price and the fee instead of a dollar value.
 The trading pool still works only with the older token vault.
 
+Adversarial pass (tests/p2p.rs "attack_" and "edge_" tests, 12 more): a different committee, out-of-range
+slots, a junk extra signature, transferring 0 or more than held, transferring during a close,
+closing at/after the term end, finalizing or challenging an open vault, the holder posing as the
+miner, and rewriting terms (end, kWh price, committee, holder) in a transfer or close are all
+refused. **Bug found and fixed:** owed x price could overflow 64 bits if KAS collapsed, which would
+have made the vault impossible to spend; owed is now computed capped at the vault (the holder gets
+the whole vault) without overflow. Known small leak: on settlement the holder can shift up to
+`FEE_MAX - actual fee` (about 0.13 KAS) from the miner's remainder to themselves.
+
 Build list: (1) peer-to-peer mint flow (miner co-signs through the offer's miner path; bot and
 CLI), (2) stake registry, (3) settlement from 48-of-64 node signatures with the trimmed mean,
 (4) challenge-window early close, with early close, challenge and settlement limited to the
