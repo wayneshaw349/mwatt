@@ -2,17 +2,31 @@
 //!
 //! * **Start:** the user proposes the price and the miner co-signs the mint (through the offer's
 //!   miner path). Nothing here reads a price at mint; the holder's kWh value is fixed in the vault.
-//! * **Settlement** (path 0), after the term ends (CLTV), by the **holder or the miner only** (their
-//!   signature): the node committee fixed in the vault at mint (the hash of its 64 keys) supplies
-//!   the price. Each node signs `blake2b(R8 || p8)` for the round `R = ENDS`. The settler passes the
-//!   committee's keys and at least `QUORUM` signed prices, sorted from lowest to highest, each with
-//!   its committee slot. The covenant checks every signature against the key in its slot, that no
-//!   slot is used twice and that the list is sorted, takes the **median** (the middle price, or the
-//!   average of the two middle ones): right as long as more than half the nodes are honest. A price signed for the exact end round is harmless to replay.
-//! * **Payout:** output 0 pays the holder at least `min(owed, vault)`, `owed = price x value`;
-//!   output 1 pays the miner the rest minus at most `fee_max` of network fee.
+//! * **Prices** come only from the node committee fixed in the vault at mint (the hash of its 64
+//!   keys). Each node signs `blake2b(R8 || p8)` for round `R`. A spender passes the committee's keys
+//!   and at least `QUORUM` signed prices for one round, sorted low to high, each with its slot. The
+//!   covenant checks every signature, that no slot is used twice and that the list is sorted, and
+//!   takes the **median** (right while more than half the nodes are honest).
+//! * **Only the holder or the miner** may spend (their signature). When they disagree, the node
+//!   median decides.
 //!
-//! Redeem script: `<VALUE8> <ENDS8> <HOLDER_KEY32> <MINER_KEY32> <COMMITTEE_HASH32> BODY`.
+//! Paths (`path` pushed by the spender):
+//!
+//! * **0 settle** (open or closing), after CLTV(ENDS): median for round `ENDS`; pay out.
+//! * **1 close** (open): median for a round `r` with `OPENED <= r < ENDS` (and CLTV(r), so never a
+//!   future round) shows backing at or below 110%. Output 0 becomes this vault in the *closing*
+//!   state holding `r` and that price. Nothing is paid yet.
+//! * **2 challenge** (closing): median for a **newer** round `r' > r` (CLTV(r')) shows backing back
+//!   above 110%. Output 0 becomes this vault *open* again. A saved old dip can't stick, because the
+//!   nodes sign every round and the other side brings a newer one.
+//! * **3 finalize** (closing), after CLTV(r + `CHALLENGE_WINDOW`) with no successful challenge: pay
+//!   out at the stored price.
+//!
+//! Payout: output 0 pays the holder at least `min(owed, vault)`, `owed = price x value`; output 1
+//! pays the miner the rest minus at most `FEE_MAX` of network fee.
+//!
+//! Redeem script: `<VALUE8> <ENDS8> <OPENED8> <STATE8> <CR8> <CP8> <HOLDER_KEY32> <MINER_KEY32>
+//! <COMMITTEE_HASH32> BODY` (STATE 0 = open, 1 = closing; CR/CP = the closing round and price).
 
 use kaspa_consensus_core::tx::ScriptPublicKey;
 use kaspa_txscript::opcodes::codes::*;
@@ -20,24 +34,59 @@ use kaspa_txscript::pay_to_script_hash_script;
 use kaspa_txscript::script_builder::{ScriptBuilder, ScriptBuilderError};
 
 pub const PATH_SETTLE: i64 = 0;
+pub const PATH_CLOSE: i64 = 1;
+pub const PATH_CHALLENGE: i64 = 2;
+pub const PATH_FINALIZE: i64 = 3;
 pub const WHO_HOLDER: i64 = 0;
 pub const WHO_MINER: i64 = 1;
-/// Committee size (slots) and how many signed prices a settlement needs.
+pub const STATE_OPEN: i64 = 0;
+pub const STATE_CLOSING: i64 = 1;
+/// Committee size (slots) and how many signed prices a spend needs.
 pub const COMMITTEE: usize = 64;
 pub const QUORUM: i64 = 48;
 /// Largest network fee the miner's remainder may cover, in sompi.
 pub const FEE_MAX: i64 = 20_000_000;
+/// How long a started early close can be challenged: 10 minutes of DAA score.
+pub const CHALLENGE_WINDOW: i64 = 6_000;
+/// Early close when the vault is at or below this percent of what holders are owed.
+pub const CLOSE_AT_PCT: i64 = 110;
+/// Header bytes: six 8-byte fields (9 each) and three 32-byte keys (33 each).
+const HDR: usize = 6 * 9 + 3 * 33;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct P2pVault {
     /// Holder's kWh value in micro-dollars, fixed at mint.
     pub value_micro_usd: i64,
     /// DAA score at which the term ends (a round boundary; nodes sign this round).
     pub ends_at: i64,
+    /// DAA score at which the vault opened (no earlier price can close it).
+    pub opened_at: i64,
+    pub state: i64,
+    pub close_round: i64,
+    pub close_price: i64,
     pub holder_key: [u8; 32],
     pub miner_key: [u8; 32],
     /// blake2b of the 64 committee keys, concatenated in slot order.
     pub committee_hash: [u8; 32],
+}
+
+impl P2pVault {
+    pub fn closing(&self, round: i64, price: i64) -> Self {
+        P2pVault {
+            state: STATE_CLOSING,
+            close_round: round,
+            close_price: price,
+            ..self.clone()
+        }
+    }
+    pub fn reopened(&self) -> Self {
+        P2pVault {
+            state: STATE_OPEN,
+            close_round: 0,
+            close_price: 0,
+            ..self.clone()
+        }
+    }
 }
 
 pub fn committee_hash(keys: &[[u8; 32]]) -> [u8; 32] {
@@ -54,6 +103,11 @@ pub fn committee_hash(keys: &[[u8; 32]]) -> [u8; 32] {
 /// What a node signs: its price for round `round`.
 pub fn node_message(round: i64, price: i64) -> [u8; 32] {
     crate::collector::report_message(round, price)
+}
+
+/// KAS owed the holder at `price` (sompi per USD), exactly as the script computes it.
+pub fn owed_at(v: &P2pVault, price: i64) -> i64 {
+    (price / 1000) * v.value_micro_usd / 1000
 }
 
 struct S {
@@ -119,6 +173,18 @@ impl S {
         self.name_top("__new");
         self.replace_by("__new", name)
     }
+    /// Drop the item called `name`, wherever it is.
+    fn drop_named(&mut self, name: &str) -> Result<(), ScriptBuilderError> {
+        let i = self.st.iter().rposition(|x| x == name).expect(name);
+        let d = (self.st.len() - 1 - i) as i64;
+        if d == 0 {
+            self.b.add_op(OpDrop)?;
+        } else {
+            self.b.add_i64(d)?.add_op(OpRoll)?.add_op(OpDrop)?;
+        }
+        self.st.remove(i);
+        Ok(())
+    }
 }
 
 fn p2pk_spk_bytes(s: &mut S, key: &str) -> Result<(), ScriptBuilderError> {
@@ -129,60 +195,19 @@ fn p2pk_spk_bytes(s: &mut S, key: &str) -> Result<(), ScriptBuilderError> {
     Ok(())
 }
 
-fn body() -> Result<Vec<u8>, ScriptBuilderError> {
-    let mut s = S {
-        b: ScriptBuilder::new(),
-        st: vec![],
-    };
-    // Entry: e63 .. e0 (each: sig slot price), m, keys, actor_sig, who, path, then the header.
-    for i in (0..COMMITTEE).rev() {
-        for f in ["sig", "slot", "price"] {
-            s.st.push(format!("e{i}{f}"));
-        }
-    }
-    for n in [
-        "m", "keys", "asig", "who", "path", "value", "ends", "hk", "mk", "ch",
-    ] {
-        s.st.push(n.into());
-    }
-    // Only input 0 may be a vault; only the settle path exists in this version.
-    s.op(OpTxInputIndex, 0, 1, "#")?
-        .num(0)?
-        .verify(OpNumEqual)?;
-    s.pick("path")?.num(PATH_SETTLE)?.verify(OpNumEqual)?;
-    s.pick("value")?.op(OpBin2Num, 1, 1, "v")?;
-    s.replace("value")?;
-    s.pick("ends")?.op(OpBin2Num, 1, 1, "e")?;
-    s.name_top("endsn");
-    // Only the holder or the miner may settle.
-    s.pick("asig")?;
-    s.pick("who")?
-        .num(WHO_HOLDER)?
-        .op(OpNumEqual, 2, 1, "isH")?;
-    s.op(OpIf, 1, 0, "")?;
-    s.pick("hk")?;
-    s.b.add_op(OpElse)?;
-    s.st.pop();
-    s.pick("mk")?;
-    s.b.add_op(OpEndIf)?;
-    s.op(OpCheckSig, 2, 1, "ok")?.op(OpVerify, 1, 0, "")?;
-    // The committee is the one fixed at mint.
-    s.pick("keys")?
-        .op(OpBlake2b, 1, 1, "h")?
-        .pick("ch")?
-        .op(OpEqualVerify, 2, 0, "")?;
-    // Not before the term ends.
-    s.pick("endsn")?.op(OpCheckLockTimeVerify, 1, 0, "")?;
-    // QUORUM <= m <= COMMITTEE; t prices dropped each side leaves the median.
+/// Verify the signed reports for round `r_name` and push their median as "med" (no other residue).
+fn median_of_reports(s: &mut S, r_name: &str) -> Result<(), ScriptBuilderError> {
+    s.pick(r_name)?.num(8)?.op(OpNum2Bin, 2, 1, "R8")?;
     s.pick("m")?.num(QUORUM)?.verify(OpGreaterThanOrEqual)?;
     s.pick("m")?
         .num(COMMITTEE as i64)?
         .verify(OpLessThanOrEqual)?;
+    // t = (m-1)/2 dropped each side leaves the median
     s.pick("m")?
         .num(1)?
         .op(OpSub, 2, 1, "t")?
         .num(2)?
-        .op(OpDiv, 2, 1, "t")?; // t = (m-1)/2: the median
+        .op(OpDiv, 2, 1, "t")?;
     s.pick("m")?.pick("t")?.op(OpSub, 2, 1, "hi")?;
     s.data(&vec![0u8; COMMITTEE])?;
     s.name_top("flags");
@@ -201,7 +226,6 @@ fn body() -> Result<Vec<u8>, ScriptBuilderError> {
             .op(OpLessThan, 2, 1, "present")?;
         s.op(OpIf, 1, 0, "")?;
         let before = s.st.clone();
-        // slot in range and unused
         s.pick(&slot)?.num(0)?.verify(OpGreaterThanOrEqual)?;
         s.pick(&slot)?.num(COMMITTEE as i64)?.verify(OpLessThan)?;
         s.pick("flags")?
@@ -213,11 +237,9 @@ fn body() -> Result<Vec<u8>, ScriptBuilderError> {
             .op(OpBin2Num, 1, 1, "f")?
             .num(0)?
             .verify(OpNumEqual)?;
-        // sorted
         s.pick(&price)?.pick("prev")?.verify(OpGreaterThanOrEqual)?;
-        // signature by the key in this slot over blake2b(R8 || p8)
         s.pick(&sig)?;
-        s.pick("ends")?; // 8 raw bytes of R
+        s.pick("R8")?;
         s.pick(&price)?
             .num(8)?
             .op(OpNum2Bin, 2, 1, "p8")?
@@ -228,7 +250,6 @@ fn body() -> Result<Vec<u8>, ScriptBuilderError> {
         s.op(OpSubstr, 3, 1, "key")?;
         s.op(OpCheckSigFromStack, 3, 1, "ok")?
             .op(OpVerify, 1, 0, "")?;
-        // new flags = flags[..slot] 01 flags[slot+1..]
         s.pick("flags")?
             .num(0)?
             .pick(&slot)?
@@ -240,7 +261,6 @@ fn body() -> Result<Vec<u8>, ScriptBuilderError> {
             .op(OpAdd, 2, 1, "st")?
             .num(COMMITTEE as i64)?;
         s.op(OpSubstr, 3, 1, "x")?.op(OpCat, 2, 1, "nf")?;
-        // new prev = price; new sum = sum + (t <= i < hi ? price : 0)
         s.pick(&price)?;
         s.name_top("np");
         s.num(i as i64)?
@@ -271,14 +291,20 @@ fn body() -> Result<Vec<u8>, ScriptBuilderError> {
         s.replace_by("np", "prev")?;
         s.replace_by("nf", "flags")?;
     }
-    // price = sum / (hi - t)
     s.pick("sum")?
         .pick("hi")?
         .pick("t")?
         .op(OpSub, 2, 1, "cnt")?
-        .op(OpDiv, 2, 1, "price")?;
-    // owed = (price / 1000) * value / 1000 ; paid = min(owed, vault)
-    s.pick("price")?
+        .op(OpDiv, 2, 1, "med")?;
+    for n in ["sum", "prev", "flags", "hi", "t", "R8"] {
+        s.drop_named(n)?;
+    }
+    Ok(())
+}
+
+/// Pay out at price `price_name`: holder first, miner the rest.
+fn payout(s: &mut S, price_name: &str) -> Result<(), ScriptBuilderError> {
+    s.pick(price_name)?
         .num(1000)?
         .op(OpDiv, 2, 1, "o")?
         .pick("value")?
@@ -286,16 +312,14 @@ fn body() -> Result<Vec<u8>, ScriptBuilderError> {
     s.num(1000)?.op(OpDiv, 2, 1, "owed")?;
     s.num(0)?.op(OpTxInputAmount, 1, 1, "amt")?;
     s.pick("owed")?.pick("amt")?.op(OpMin, 2, 1, "paid")?;
-    // output 0: holder, at least paid
     s.num(0)?
         .op(OpTxOutputAmount, 1, 1, "o0")?
         .pick("paid")?
         .verify(OpGreaterThanOrEqual)?;
-    p2pk_spk_bytes(&mut s, "hk")?;
+    p2pk_spk_bytes(s, "hk")?;
     s.num(0)?
         .op(OpTxOutputSpk, 1, 1, "s0")?
         .op(OpEqualVerify, 2, 0, "")?;
-    // output 1: miner, at least amt - paid - FEE_MAX (when positive)
     s.pick("amt")?
         .pick("paid")?
         .op(OpSub, 2, 1, "r")?
@@ -307,28 +331,270 @@ fn body() -> Result<Vec<u8>, ScriptBuilderError> {
         .op(OpTxOutputAmount, 1, 1, "o1")?
         .pick("rest")?
         .verify(OpGreaterThanOrEqual)?;
-    p2pk_spk_bytes(&mut s, "mk")?;
+    p2pk_spk_bytes(s, "mk")?;
     s.num(1)?
         .op(OpTxOutputSpk, 1, 1, "s1")?
         .op(OpEqualVerify, 2, 0, "")?;
     s.b.add_op(OpEndIf)?;
-    let left = s.st.len() as i64;
-    crate::drop_n(&mut s.b, left)?;
-    s.b.add_i64(1)?;
+    Ok(())
+}
+
+/// Backing test at "med": pushes 1 if the vault is at or below CLOSE_AT_PCT of what holders are owed.
+fn at_or_below_close_line(s: &mut S) -> Result<(), ScriptBuilderError> {
+    s.pick("med")?
+        .num(1000)?
+        .op(OpDiv, 2, 1, "o")?
+        .pick("value")?
+        .op(OpMul, 2, 1, "o")?;
+    s.num(1000)?
+        .op(OpDiv, 2, 1, "ow")?
+        .num(CLOSE_AT_PCT)?
+        .op(OpMul, 2, 1, "line")?;
+    s.num(0)?
+        .op(OpTxInputAmount, 1, 1, "amt")?
+        .num(100)?
+        .op(OpMul, 2, 1, "amt100")?;
+    s.op(OpGreaterThanOrEqual, 2, 1, "low")?; // line >= amt*100
+    Ok(())
+}
+
+/// Output 0 must be this vault with STATE/CR/CP = the three named items, at least our KAS.
+fn expect_same_vault(
+    s: &mut S,
+    state: &str,
+    cr: &str,
+    cp: &str,
+    own_len: usize,
+) -> Result<(), ScriptBuilderError> {
+    s.data(&[0x08])?;
+    s.pick("value")?
+        .num(8)?
+        .op(OpNum2Bin, 2, 1, "x")?
+        .op(OpCat, 2, 1, "new")?;
+    for f in ["endsn", "openedn", state, cr, cp] {
+        s.data(&[0x08])?.op(OpCat, 2, 1, "new")?;
+        s.pick(f)?
+            .num(8)?
+            .op(OpNum2Bin, 2, 1, "x")?
+            .op(OpCat, 2, 1, "new")?;
+    }
+    for k in ["hk", "mk", "ch"] {
+        s.data(&[0x20])?.op(OpCat, 2, 1, "new")?;
+        s.pick(k)?.op(OpCat, 2, 1, "new")?;
+    }
+    // + BODY, the last own_len - HDR bytes of our signature script
+    s.op(OpTxInputIndex, 0, 1, "#")?;
+    s.op(OpTxInputIndex, 0, 1, "#")?
+        .op(OpTxInputScriptSigLen, 1, 1, "len")?;
+    s.op(OpDup, 1, 2, "len")?
+        .num(own_len as i64 - HDR as i64)?
+        .op(OpSub, 2, 1, "st")?
+        .op(OpSwap, 2, 2, "#")?;
+    s.op(OpTxInputScriptSigSubstr, 3, 1, "body")?
+        .op(OpCat, 2, 1, "new")?;
+    s.op(OpBlake2b, 1, 1, "h")?;
+    s.data(&[0x00, 0x00, OpBlake2b, 0x20])?
+        .op(OpSwap, 2, 2, "#")?
+        .op(OpCat, 2, 1, "r")?;
+    s.data(&[OpEqual])?.op(OpCat, 2, 1, "r")?;
+    s.num(0)?
+        .op(OpTxOutputSpk, 1, 1, "spk")?
+        .op(OpEqualVerify, 2, 0, "")?;
+    s.num(0)?
+        .op(OpTxOutputAmount, 1, 1, "o")?
+        .num(0)?
+        .op(OpTxInputAmount, 1, 1, "i")?;
+    s.verify(OpGreaterThanOrEqual)?;
+    Ok(())
+}
+
+fn body(own_len: usize) -> Result<Vec<u8>, ScriptBuilderError> {
+    let mut s = S {
+        b: ScriptBuilder::new(),
+        st: vec![],
+    };
+    // Entry: e63 .. e0 (sig slot price), m, keys, r, asig, who, path, then the header pushes.
+    for i in (0..COMMITTEE).rev() {
+        for f in ["sig", "slot", "price"] {
+            s.st.push(format!("e{i}{f}"));
+        }
+    }
+    for n in [
+        "m", "keys", "r", "asig", "who", "path", "value", "ends", "opened", "state", "cr", "cp",
+        "hk", "mk", "ch",
+    ] {
+        s.st.push(n.into());
+    }
+    s.op(OpTxInputIndex, 0, 1, "#")?
+        .num(0)?
+        .verify(OpNumEqual)?;
+    for (raw, n) in [
+        ("value", "value"),
+        ("ends", "endsn"),
+        ("opened", "openedn"),
+        ("state", "staten"),
+        ("cr", "crn"),
+        ("cp", "cpn"),
+    ] {
+        s.pick(raw)?.op(OpBin2Num, 1, 1, "v")?;
+        if raw == n {
+            s.replace(n)?;
+        } else {
+            s.name_top(n);
+        }
+    }
+    // Only the holder or the miner.
+    s.pick("asig")?;
+    s.pick("who")?
+        .num(WHO_HOLDER)?
+        .op(OpNumEqual, 2, 1, "isH")?;
+    s.op(OpIf, 1, 0, "")?;
+    s.pick("hk")?;
+    s.b.add_op(OpElse)?;
+    s.st.pop();
+    s.pick("mk")?;
+    s.b.add_op(OpEndIf)?;
+    s.op(OpCheckSig, 2, 1, "ok")?.op(OpVerify, 1, 0, "")?;
+
+    // Which round the reports are for, and the timing rules, per path.
+    // settle: R = ENDS, CLTV(ENDS). close: open, OPENED <= r < ENDS, CLTV(r). challenge: closing,
+    // r > CR, CLTV(r). finalize: closing, CLTV(CR + window), no reports.
+    s.pick("path")?
+        .num(PATH_SETTLE)?
+        .op(OpNumEqual, 2, 1, "c")?;
+    s.op(OpIf, 1, 0, "")?;
+    let base = s.st.clone();
+    s.pick("endsn")?.op(OpCheckLockTimeVerify, 1, 0, "")?;
+    s.pick("endsn")?;
+    s.name_top("R");
+    s.b.add_op(OpElse)?;
+    s.st = base.clone();
+    s.pick("path")?.num(PATH_CLOSE)?.op(OpNumEqual, 2, 1, "c")?;
+    s.op(OpIf, 1, 0, "")?;
+    s.pick("staten")?.num(STATE_OPEN)?.verify(OpNumEqual)?;
+    s.pick("r")?.pick("openedn")?.verify(OpGreaterThanOrEqual)?;
+    s.pick("r")?.pick("endsn")?.verify(OpLessThan)?;
+    s.pick("r")?.op(OpCheckLockTimeVerify, 1, 0, "")?;
+    s.pick("r")?;
+    s.name_top("R");
+    s.b.add_op(OpElse)?;
+    s.st = base.clone();
+    s.pick("path")?
+        .num(PATH_CHALLENGE)?
+        .op(OpNumEqual, 2, 1, "c")?;
+    s.op(OpIf, 1, 0, "")?;
+    s.pick("staten")?.num(STATE_CLOSING)?.verify(OpNumEqual)?;
+    s.pick("r")?.pick("crn")?.verify(OpGreaterThan)?;
+    s.pick("r")?.op(OpCheckLockTimeVerify, 1, 0, "")?;
+    s.pick("r")?;
+    s.name_top("R");
+    s.b.add_op(OpElse)?;
+    s.st = base.clone();
+    s.pick("path")?.num(PATH_FINALIZE)?.verify(OpNumEqual)?;
+    s.pick("staten")?.num(STATE_CLOSING)?.verify(OpNumEqual)?;
+    s.pick("crn")?
+        .num(CHALLENGE_WINDOW)?
+        .op(OpAdd, 2, 1, "w")?
+        .op(OpCheckLockTimeVerify, 1, 0, "")?;
+    s.num(0)?;
+    s.name_top("R");
+    s.b.add_op(OpEndIf)?;
+    s.b.add_op(OpEndIf)?;
+    s.b.add_op(OpEndIf)?;
+
+    // The price: the committee median for round R, or the stored closing price on finalize.
+    // The committee is the one fixed at mint (checked whenever reports are used).
+    s.pick("path")?
+        .num(PATH_FINALIZE)?
+        .op(OpNumEqual, 2, 1, "fin")?;
+    s.op(OpIf, 1, 0, "")?;
+    let base = s.st.clone();
+    s.pick("cpn")?;
+    s.name_top("med");
+    s.b.add_op(OpElse)?;
+    s.st = base.clone();
+    s.pick("keys")?
+        .op(OpBlake2b, 1, 1, "h")?
+        .pick("ch")?
+        .op(OpEqualVerify, 2, 0, "")?;
+    median_of_reports(&mut s, "R")?;
+    s.b.add_op(OpEndIf)?;
+
+    // What happens with the price, per path.
+    let base = s.st.clone();
+    s.pick("path")?.num(PATH_CLOSE)?.op(OpNumEqual, 2, 1, "c")?;
+    s.op(OpIf, 1, 0, "")?;
+    {
+        at_or_below_close_line(&mut s)?;
+        s.op(OpVerify, 1, 0, "")?;
+        s.num(STATE_CLOSING)?;
+        s.name_top("ns");
+        expect_same_vault(&mut s, "ns", "r", "med", own_len)?;
+        finish(&mut s)?;
+    }
+    s.b.add_op(OpElse)?;
+    s.st = base.clone();
+    s.pick("path")?
+        .num(PATH_CHALLENGE)?
+        .op(OpNumEqual, 2, 1, "c")?;
+    s.op(OpIf, 1, 0, "")?;
+    {
+        at_or_below_close_line(&mut s)?;
+        s.op(OpNot, 1, 1, "high")?.op(OpVerify, 1, 0, "")?;
+        s.num(STATE_OPEN)?;
+        s.name_top("ns");
+        s.num(0)?;
+        s.name_top("z");
+        expect_same_vault(&mut s, "ns", "z", "z", own_len)?;
+    }
+    finish(&mut s)?;
+    s.b.add_op(OpElse)?;
+    s.st = base.clone();
+    payout(&mut s, "med")?; // settle or finalize
+    finish(&mut s)?;
+    s.b.add_op(OpEndIf)?;
+    s.b.add_op(OpEndIf)?;
     Ok(s.b.drain())
 }
 
+/// Clear everything this branch's model holds and leave `1`.
+fn finish(s: &mut S) -> Result<(), ScriptBuilderError> {
+    let n = s.st.len() as i64;
+    crate::drop_n(&mut s.b, n)?;
+    s.b.add_i64(1)?;
+    s.st.clear();
+    Ok(())
+}
+
+// ---- builders ----
+
 pub fn p2p_redeem(v: &P2pVault) -> Vec<u8> {
-    let mut r = vec![0x08];
-    r.extend(v.value_micro_usd.to_le_bytes());
-    r.push(0x08);
-    r.extend(v.ends_at.to_le_bytes());
-    for k in [&v.holder_key, &v.miner_key, &v.committee_hash] {
-        r.push(0x20);
-        r.extend(k);
+    let mut h = vec![];
+    for x in [
+        v.value_micro_usd,
+        v.ends_at,
+        v.opened_at,
+        v.state,
+        v.close_round,
+        v.close_price,
+    ] {
+        h.push(0x08);
+        h.extend(x.to_le_bytes());
     }
-    r.extend(body().expect("p2p vault builds"));
-    r
+    for k in [&v.holder_key, &v.miner_key, &v.committee_hash] {
+        h.push(0x20);
+        h.extend(k);
+    }
+    assert_eq!(h.len(), HDR);
+    let mut len = HDR + body(0).expect("p2p vault builds").len();
+    loop {
+        let bd = body(len).expect("p2p vault builds");
+        if HDR + bd.len() == len {
+            h.extend(bd);
+            return h;
+        }
+        len = HDR + bd.len();
+    }
 }
 
 pub fn p2p_spk(v: &P2pVault) -> ScriptPublicKey {
@@ -342,24 +608,27 @@ pub fn p2pk_spk(key: &[u8; 32]) -> ScriptPublicKey {
     ScriptPublicKey::from_vec(0, s)
 }
 
-/// Compute budget a settlement input declares: the signatures (see `exec::budget`) plus about
-/// 200,000 units for checking 64 slots, the sort order and the median (measured).
+/// Compute budget a spend declares: its signatures (see `exec::budget`) plus about 250,000 units
+/// for checking 64 slots, the sort order, the median and rebuilding the vault (measured).
 pub fn settle_budget(signature_script: &[u8]) -> u16 {
-    crate::exec::budget(signature_script) + 20
+    crate::exec::budget(signature_script) + 25
 }
 
-/// The price the covenant computes from signed prices `sorted` (lowest first).
+/// The price the covenant computes from signed prices `sorted` (lowest first): the median.
 pub fn settle_price(sorted: &[i64]) -> i64 {
     crate::collector::median(sorted)
 }
 
-/// Settlement pushes. `reports` = (slot, price, sig), sorted by price; `actor_sig` is the
-/// holder's or miner's transaction signature (65 bytes with the sighash type).
-pub fn settle_pushes(
+/// Pushes for any path. `reports` = (slot, price, sig) sorted by price, for round `r` (settle
+/// uses ENDS and ignores `r`; finalize needs no reports); `actor_sig` is the holder's or miner's
+/// transaction signature.
+pub fn spend_pushes(
     reports: &[(usize, i64, [u8; 64])],
     keys: &[[u8; 32]],
+    r: i64,
     actor_sig: &[u8],
     who: i64,
+    path: i64,
 ) -> Vec<u8> {
     assert!(reports.len() <= COMMITTEE);
     let mut b = ScriptBuilder::new();
@@ -380,8 +649,18 @@ pub fn settle_pushes(
     b.add_i64(reports.len() as i64).unwrap();
     let blob: Vec<u8> = keys.iter().flatten().copied().collect();
     b.add_data(&blob).unwrap();
+    b.add_i64(r).unwrap();
     b.add_data(actor_sig).unwrap();
     b.add_i64(who).unwrap();
-    b.add_i64(PATH_SETTLE).unwrap();
+    b.add_i64(path).unwrap();
     b.drain()
+}
+
+pub fn settle_pushes(
+    reports: &[(usize, i64, [u8; 64])],
+    keys: &[[u8; 32]],
+    actor_sig: &[u8],
+    who: i64,
+) -> Vec<u8> {
+    spend_pushes(reports, keys, 0, actor_sig, who, PATH_SETTLE)
 }

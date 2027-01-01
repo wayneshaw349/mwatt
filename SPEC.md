@@ -389,6 +389,13 @@ volume (wallets enforce it). Committees can be sampled across several groups of 
 ("clusters") for diversity. Wallets and miner
 bots read the live stakes when they agree a vault's 64-node committee at mint.
 
+Built: **challenge-window early close** in the same P2P vault (tests/p2p.rs, 22 tests in all).
+Paths: 0 settle, 1 close (median for a round OPENED <= r < ENDS, CLTV(r), backing <= 110%: the
+vault moves to *closing* with r and that price), 2 challenge (a newer round r' > r with backing
+above 110%: the vault reopens), 3 finalize (after CLTV(r + 10 min): pay at the stored price). Only
+the holder or the miner may spend. Measured mass: settle/close/challenge with 48 prices about
+68,000; finalize about 49,000 (all under 100,000).
+
 Build list: (1) peer-to-peer mint flow (miner co-signs through the offer's miner path; bot and
 CLI), (2) stake registry, (3) settlement from 48-of-64 node signatures with the trimmed mean,
 (4) challenge-window early close, with early close, challenge and settlement limited to the
