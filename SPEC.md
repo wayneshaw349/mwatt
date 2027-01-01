@@ -345,7 +345,7 @@ term that already ended). Both come from one shared price UTXO, so the design re
 Nodes: registered in a registry covenant with a 50,000 KAS refundable stake (raised as volume
 grows), 64 per round (random committee when more join). Each node signs one price per round: its
 own 30-minute average over several exchanges, bound to the round number. Signatures are messages,
-not transactions. Outliers and no-shows lose part of the stake; nodes in the middle are paid from
+not transactions. Outliers and no-shows are not paid for that round; nodes in the middle are paid from
 the 8% node share.
 
 Costs (KAS $0.03; 100 sompi/gram + 10%; one signature check ~1,000 mass):
@@ -382,10 +382,12 @@ that for needing more nodes online.
 Built: **node stake** (`mwatt-covenant::stake`, tests/stake.rs, 8 tests). No shared registry UTXO:
 the registry is every UTXO with the stake code, one per node, holding at least 50,000 KAS. The
 node starts its own stake by sending to its stake address; nothing to twin. Exit: the node signs,
-the stake moves to an exiting state; withdraw only once that UTXO is 7 days old (CSV). Slash:
-anyone with two different prices the node signed for one round sends at least half the stake to
-the penalty address fixed in the stake (the oracle nodes' fee box, shared by the honest nodes) and
-may take the rest (half always leaving stops a node using it to skip its exit delay). Wallets and miner
+the stake moves to an exiting state; withdraw only once that UTXO is 7 days old (CSV). **No
+slashing:** a stake is never taken or burned. A node that doesn't do the work, or lands outside the
+middle, just isn't paid that round; one that signs two prices for one round can be left out of
+future committees (the two signatures are public proof). The minimum stake can rise with M-watt
+volume (wallets enforce it). Committees can be sampled across several groups of nodes
+("clusters") for diversity. Wallets and miner
 bots read the live stakes when they agree a vault's 64-node committee at mint.
 
 Build list: (1) peer-to-peer mint flow (miner co-signs through the offer's miner path; bot and

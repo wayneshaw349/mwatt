@@ -1,5 +1,4 @@
-//! Node stake: the node's own bond; exit waits 7 days; lying (two prices for one round) sends half to
-//! the penalty address (the oracle nodes' fee box).
+//! Node stake: the node's own bond; exit waits 7 days; never slashed, burned or taken.
 
 use kaspa_consensus_core::hashing::sighash::{
     calc_schnorr_signature_hash, SigHashReusedValuesUnsync,
@@ -11,16 +10,11 @@ use kaspa_consensus_core::tx::{
 };
 use kaspa_txscript::caches::Cache;
 use kaspa_txscript::{pay_to_script_hash_signature_script, EngineCtx, TxScriptEngine};
-use mwatt_covenant::p2p::{node_message, p2pk_spk};
+use mwatt_covenant::p2p::p2pk_spk;
 use mwatt_covenant::stake::*;
 use secp256k1::{Keypair, Message, Secp256k1, SecretKey};
 
 const STAKE: u64 = MIN_STAKE;
-
-/// Penalty address: the oracle nodes' fee box (any fixed script works; burn_spk() also does).
-fn nodebox() -> ScriptPublicKey {
-    p2pk_spk(&[0x7f; 32])
-}
 
 fn kp(b: u8) -> Keypair {
     Keypair::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[b; 32]).unwrap())
@@ -34,57 +28,41 @@ fn node() -> Keypair {
 fn other() -> Keypair {
     kp(62)
 }
-fn nsig(k: &Keypair, round: i64, price: i64) -> [u8; 64] {
-    Secp256k1::new()
-        .sign_schnorr_no_aux_rand(&Message::from_digest(node_message(round, price)), k)
-        .serialize()
-}
-
-enum Push {
-    /// Path pushes that need the node's transaction signature (built with the signer).
-    Signed(fn(&[u8]) -> Vec<u8>, Keypair),
-    Raw(Vec<u8>),
-}
 
 fn spend(
     state: i64,
-    push: Push,
+    path: fn(&[u8]) -> Vec<u8>,
+    signer: Keypair,
     outputs: Vec<TransactionOutput>,
     sequence: u64,
 ) -> Result<(), String> {
     let key = x(&node());
-    let utxo = UtxoEntry::new(STAKE, stake_spk(&key, state, &nodebox()), 0, false, None);
+    let utxo = UtxoEntry::new(STAKE, stake_spk(&key, state), 0, false, None);
     let mut input = TransactionInput::new(
         TransactionOutpoint::new(Default::default(), 0),
         vec![],
         sequence,
         4,
     );
-    let pushes = match push {
-        Push::Raw(p) => p,
-        Push::Signed(f, signer) => {
-            let tx0 = Transaction::new(
-                1,
-                vec![input.clone()],
-                outputs.clone(),
-                0,
-                Default::default(),
-                0,
-                vec![],
-            );
-            let mtx = MutableTransaction::with_entries(tx0, vec![utxo.clone()]);
-            let reused = SigHashReusedValuesUnsync::new();
-            let h = calc_schnorr_signature_hash(&mtx.as_verifiable(), 0, SIG_HASH_ALL, &reused);
-            let mut s = Secp256k1::new()
-                .sign_schnorr_no_aux_rand(&Message::from_digest(h.as_bytes()), &signer)
-                .serialize()
-                .to_vec();
-            s.push(SIG_HASH_ALL.to_u8());
-            f(&s)
-        }
-    };
+    let tx0 = Transaction::new(
+        1,
+        vec![input.clone()],
+        outputs.clone(),
+        0,
+        Default::default(),
+        0,
+        vec![],
+    );
+    let mtx = MutableTransaction::with_entries(tx0, vec![utxo.clone()]);
+    let reused = SigHashReusedValuesUnsync::new();
+    let h = calc_schnorr_signature_hash(&mtx.as_verifiable(), 0, SIG_HASH_ALL, &reused);
+    let mut s = Secp256k1::new()
+        .sign_schnorr_no_aux_rand(&Message::from_digest(h.as_bytes()), &signer)
+        .serialize()
+        .to_vec();
+    s.push(SIG_HASH_ALL.to_u8());
     input.signature_script =
-        pay_to_script_hash_signature_script(stake_redeem(&key, state, &nodebox()), pushes).unwrap();
+        pay_to_script_hash_signature_script(stake_redeem(&key, state), path(&s)).unwrap();
     let tx = Transaction::new(
         1,
         vec![input.clone()],
@@ -115,28 +93,25 @@ fn to(spk: ScriptPublicKey, v: u64) -> TransactionOutput {
 
 #[test]
 fn node_starts_to_exit() {
-    let out = vec![to(stake_spk(&x(&node()), STATE_EXITING, &nodebox()), STAKE)];
-    assert_eq!(
-        spend(STATE_ACTIVE, Push::Signed(exit_pushes, node()), out, 0),
-        Ok(())
-    );
+    let out = vec![to(stake_spk(&x(&node()), STATE_EXITING), STAKE)];
+    assert_eq!(spend(STATE_ACTIVE, exit_pushes, node(), out, 0), Ok(()));
 }
 
 #[test]
 fn only_the_node_can_start_its_exit() {
-    let out = vec![to(stake_spk(&x(&node()), STATE_EXITING, &nodebox()), STAKE)];
-    assert!(spend(STATE_ACTIVE, Push::Signed(exit_pushes, other()), out, 0).is_err());
+    let out = vec![to(stake_spk(&x(&node()), STATE_EXITING), STAKE)];
+    assert!(spend(STATE_ACTIVE, exit_pushes, other(), out, 0).is_err());
 }
 
 #[test]
 fn exit_must_keep_the_whole_stake_in_place() {
     let out = vec![
-        to(stake_spk(&x(&node()), STATE_EXITING, &nodebox()), STAKE - 1),
+        to(stake_spk(&x(&node()), STATE_EXITING), STAKE - 1),
         to(p2pk_spk(&x(&node())), 1),
     ];
-    assert!(spend(STATE_ACTIVE, Push::Signed(exit_pushes, node()), out, 0).is_err());
+    assert!(spend(STATE_ACTIVE, exit_pushes, node(), out, 0).is_err());
     let out = vec![to(p2pk_spk(&x(&node())), STAKE)];
-    assert!(spend(STATE_ACTIVE, Push::Signed(exit_pushes, node()), out, 0).is_err());
+    assert!(spend(STATE_ACTIVE, exit_pushes, node(), out, 0).is_err());
 }
 
 #[test]
@@ -144,7 +119,8 @@ fn an_active_stake_cannot_be_withdrawn() {
     let out = vec![to(p2pk_spk(&x(&node())), STAKE)];
     assert!(spend(
         STATE_ACTIVE,
-        Push::Signed(withdraw_pushes, node()),
+        withdraw_pushes,
+        node(),
         out,
         EXIT_DELAY as u64
     )
@@ -156,7 +132,8 @@ fn withdraw_waits_seven_days() {
     let out = vec![to(p2pk_spk(&x(&node())), STAKE)];
     assert!(spend(
         STATE_EXITING,
-        Push::Signed(withdraw_pushes, node()),
+        withdraw_pushes,
+        node(),
         out.clone(),
         EXIT_DELAY as u64 - 1
     )
@@ -164,7 +141,8 @@ fn withdraw_waits_seven_days() {
     assert_eq!(
         spend(
             STATE_EXITING,
-            Push::Signed(withdraw_pushes, node()),
+            withdraw_pushes,
+            node(),
             out,
             EXIT_DELAY as u64
         ),
@@ -173,62 +151,17 @@ fn withdraw_waits_seven_days() {
 }
 
 #[test]
-fn two_prices_for_one_round_send_half_to_the_honest_nodes() {
-    let (r, pa, pb) = (864_000, 4_300_000_000, 4_400_000_000);
-    let p = slash_pushes(pa, &nsig(&node(), r, pa), pb, &nsig(&node(), r, pb), r);
-    let out = vec![
-        to(p2pk_spk(&x(&other())), STAKE / 2),
-        to(nodebox(), STAKE / 2),
-    ];
-    assert_eq!(
-        spend(STATE_ACTIVE, Push::Raw(p.clone()), out.clone(), 0),
-        Ok(())
-    );
-    // an exiting node can still be caught
-    assert_eq!(spend(STATE_EXITING, Push::Raw(p), out, 0), Ok(()));
-}
-
-#[test]
-fn slash_needs_two_different_prices_from_this_node() {
-    let (r, pa, pb) = (864_000, 4_300_000_000, 4_400_000_000);
-    let out = vec![
-        to(p2pk_spk(&x(&other())), STAKE / 2),
-        to(nodebox(), STAKE / 2),
-    ];
-    // same price twice: no lie
-    let same = slash_pushes(pa, &nsig(&node(), r, pa), pa, &nsig(&node(), r, pa), r);
-    assert!(spend(STATE_ACTIVE, Push::Raw(same), out.clone(), 0).is_err());
-    // different rounds: no lie
-    let rounds = slash_pushes(pa, &nsig(&node(), r, pa), pb, &nsig(&node(), r + 1, pb), r);
-    assert!(spend(STATE_ACTIVE, Push::Raw(rounds), out.clone(), 0).is_err());
-    // another node's signature
-    let forged = slash_pushes(pa, &nsig(&node(), r, pa), pb, &nsig(&other(), r, pb), r);
-    assert!(spend(STATE_ACTIVE, Push::Raw(forged), out, 0).is_err());
-}
-
-#[test]
-fn slash_must_pay_the_nodes_at_least_half() {
-    let (r, pa, pb) = (864_000, 4_300_000_000, 4_400_000_000);
-    let p = slash_pushes(pa, &nsig(&node(), r, pa), pb, &nsig(&node(), r, pb), r);
-    let out = vec![
-        to(p2pk_spk(&x(&other())), STAKE / 2 + 1),
-        to(nodebox(), STAKE / 2 - 1),
-    ];
-    assert!(spend(STATE_ACTIVE, Push::Raw(p.clone()), out, 0).is_err());
-    let out = vec![
-        to(p2pk_spk(&x(&other())), STAKE / 2),
-        to(p2pk_spk(&x(&node())), STAKE / 2),
-    ];
-    assert!(spend(STATE_ACTIVE, Push::Raw(p), out, 0).is_err());
-}
-
-#[test]
-fn penalty_cannot_be_redirected_to_the_burn_key_or_anyone_else() {
-    let (r, pa, pb) = (864_000, 4_300_000_000, 4_400_000_000);
-    let p = slash_pushes(pa, &nsig(&node(), r, pa), pb, &nsig(&node(), r, pb), r);
-    let out = vec![
-        to(p2pk_spk(&x(&other())), STAKE / 2),
-        to(burn_spk(), STAKE / 2),
-    ];
-    assert!(spend(STATE_ACTIVE, Push::Raw(p), out, 0).is_err());
+fn nobody_else_can_take_the_stake() {
+    for state in [STATE_ACTIVE, STATE_EXITING] {
+        let out = vec![to(p2pk_spk(&x(&other())), STAKE)];
+        assert!(spend(
+            state,
+            withdraw_pushes,
+            other(),
+            out.clone(),
+            EXIT_DELAY as u64
+        )
+        .is_err());
+        assert!(spend(state, exit_pushes, other(), out, 0).is_err());
+    }
 }
