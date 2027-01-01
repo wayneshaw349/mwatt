@@ -471,6 +471,13 @@ seller's remainder still listed at the same ask, then an output paying the selle
 ceil(ask x units / 1000), the usage fee to the miner's fee box last. Buy side = miner offers.
 No new signature checks (still 15).
 
+Settlement fees, split: settling one vault with all 64 nodes costs about 0.233 KAS in network fees
+(5 collect batches + the settle). The user pays half at mint (about 0.12 KAS, added to the vault
+and reaching the miner at payout); the miner's bot settles at term end and pays the fees, so each
+side pays half. The holder's watcher waits 5 minutes for the miner's bot and then settles itself.
+Smallest mint: $10 of kWh value (below that the fees are too large a share). Still cheaper than a
+USDT round trip for any vault above about $3.
+
 Build list: (1) peer-to-peer mint flow (miner co-signs through the offer's miner path; bot and
 CLI), (2) stake registry, (3) settlement from 48-of-64 node signatures with the trimmed mean,
 (4) challenge-window early close, with early close, challenge and settlement limited to the

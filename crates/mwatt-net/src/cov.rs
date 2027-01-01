@@ -711,6 +711,16 @@ pub fn build_offer_move(
 }
 
 /// What a peer-to-peer mint locks and pays, at the price both sides agreed.
+/// Network fees to settle one vault with all 64 nodes counted: 5 collect batches and the settle
+/// (measured: 0.233 KAS).
+pub const SETTLE_COST: i64 = 23_300_000;
+/// The user's half, paid into the vault at mint; it reaches the miner at payout, and the miner's
+/// bot pays the settlement fees. So each side pays half.
+pub const SETTLE_SHARE: i64 = SETTLE_COST / 2;
+/// Smallest vault a mint accepts: $10 of kWh value (micro-dollars), so each side's half of the
+/// settlement fees stays a small part of what it pays or earns.
+pub const MIN_VAULT_MICRO_USD: i64 = 10_000_000;
+
 #[derive(Clone, Debug)]
 pub struct P2pMintPlan {
     pub owed: i64,
@@ -727,7 +737,7 @@ pub fn plan_p2p_mint(v: &mwatt_covenant::p2p::P2pVault, price: i64, term_fee: i6
         owed,
         miner_lock,
         node_part,
-        vault_kas: owed + miner_lock + term_fee - node_part,
+        vault_kas: owed + miner_lock + term_fee - node_part + SETTLE_SHARE,
     }
 }
 
@@ -751,10 +761,13 @@ pub fn build_p2p_mint(
     node_box: &Utxo,
 ) -> Result<(Transaction, Vec<UtxoEntry>, P2pMintPlan), String> {
     let plan = plan_p2p_mint(vault, price, term_fee);
+    if vault.units as i128 * vault.kwh_micro_usd as i128 / 1000 < MIN_VAULT_MICRO_USD as i128 {
+        return Err("the smallest mint is $10 of kWh value".into());
+    }
     if offer.1.amount < plan.miner_lock as u64 + 1 {
         return Err("the offer can't cover half the owed value".into());
     }
-    let user_pays = (plan.owed + term_fee) as u64;
+    let user_pays = (plan.owed + term_fee + SETTLE_SHARE) as u64;
     let redeem =
         mwatt_covenant::offer::offer_redeem(quote_ppm, &xonly(miner), offer_terms, redeem_len());
     let nb_sig = pay_to_script_hash_signature_script(
@@ -1718,7 +1731,7 @@ mod lifecycle_tests {
             .map(|i| xonly(&key(100 + i as u8)))
             .collect();
         let vault = P2pVault {
-            units: 100_000,
+            units: 250_000, // 250 M-watt at $0.045 = $11.25, above the $10 minimum
             kwh_micro_usd: 45_000,
             ends_at: 900_000,
             opened_at: 36_000,
@@ -1760,7 +1773,7 @@ mod lifecycle_tests {
         assert_eq!(verify(&tx, &entries), Ok(()));
         assert_eq!(
             tx.outputs[0].value as i64,
-            owed + owed / 2 + term_fee - plan.node_part
+            owed + owed / 2 + term_fee - plan.node_part + SETTLE_SHARE
         );
         assert_eq!(tx.outputs[1].value, 500 * KAS - plan.miner_lock as u64);
         assert_eq!(
@@ -2899,7 +2912,7 @@ mod p2p_flow_tests {
             "2% off: the bot refuses"
         );
         let vault = P2pVault {
-            units: 100_000,
+            units: 250_000, // 250 M-watt at $0.045 = $11.25, above the $10 minimum
             kwh_micro_usd: 45_000,
             ends_at: 900_000,
             opened_at: 36_000,
@@ -2939,6 +2952,54 @@ mod p2p_flow_tests {
             vault_utxo,
             price,
         }
+    }
+
+    #[test]
+    fn mints_under_10_dollars_are_refused_and_the_user_pays_half_of_settlement() {
+        let w = minted();
+        // the vault holds the user's half of the settlement fees on top of owed + backing + fee
+        let owed = mwatt_covenant::p2p::owed_at(&w.vault, w.price);
+        let plan = plan_p2p_mint(&w.vault, w.price, owed / 1000 * 2_133 / 1000);
+        assert_eq!(w.vault_utxo.1.amount as i64, plan.vault_kas);
+        assert!(plan.vault_kas >= plan.owed + plan.miner_lock + SETTLE_SHARE);
+        let small = P2pVault {
+            units: 200_000,
+            ..w.vault.clone()
+        }; // $9
+        let t = offer_template(&w.miner, &[[1u8; 32]; 5], [9u8; 32]);
+        let offer = (
+            TransactionOutpoint::new(Hash::from_bytes([3; 32]), 0),
+            UtxoEntry::new(
+                100_000_000_000,
+                offer_spk_of(&w.miner, 2_133, &t),
+                5,
+                false,
+                None,
+            ),
+        );
+        let nb = (
+            TransactionOutpoint::new(Hash::from_bytes([4; 32]), 0),
+            UtxoEntry::new(
+                200_000_000,
+                mwatt_covenant::nodebox::nodebox_spk(&[[1u8; 32]; 5], 3),
+                5,
+                false,
+                None,
+            ),
+        );
+        let e = build_p2p_mint(
+            &w.user,
+            &[coin(&w.user, 200, 1_000)],
+            &w.miner,
+            &offer,
+            &t,
+            2_133,
+            &small,
+            w.price,
+            1,
+            &nb,
+        );
+        assert!(e.unwrap_err().contains("$10"));
     }
 
     #[test]

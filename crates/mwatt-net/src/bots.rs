@@ -156,6 +156,10 @@ pub fn at_or_below_line(v: &P2pVault, vault_sompi: u64, price: i64) -> bool {
     (vault_sompi as i128) * 100 <= owed * p2pv::CLOSE_AT_PCT as i128
 }
 
+/// How long the holder's watcher waits after the term for the miner's bot to settle, before it
+/// does so itself (5 minutes of DAA score).
+pub const WATCHER_GRACE: i64 = 3_000;
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Role {
     Miner,
@@ -196,7 +200,13 @@ pub fn decide(
         }
         return Action::Wait;
     }
-    if now >= v.ends_at {
+    // the miner's bot settles (and pays the fees) right away; the holder's watcher is the backup
+    let start = if role == Role::Miner {
+        v.ends_at
+    } else {
+        v.ends_at + WATCHER_GRACE
+    };
+    if now >= start {
         return Action::Settle;
     }
     if let Some((r, med)) = latest {
@@ -433,7 +443,12 @@ mod tests {
             decide(&v, thin, 50_000, Some((49_800, P)), Role::Holder),
             Close(49_800)
         );
-        assert_eq!(decide(&v, healthy, 100_000, None, Role::Holder), Settle); // the moment it ends
+        assert_eq!(decide(&v, healthy, 100_000, None, Role::Miner), Settle); // the miner: the moment it ends
+        assert_eq!(decide(&v, healthy, 100_000, None, Role::Holder), Wait); // the watcher waits for the miner
+        assert_eq!(
+            decide(&v, healthy, 100_000 + WATCHER_GRACE, None, Role::Holder),
+            Settle
+        ); // then steps in
         let c = v.closing(49_800, P);
         // price recovered: the miner challenges, the holder waits
         assert_eq!(
