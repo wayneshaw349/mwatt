@@ -16,7 +16,7 @@
 //!                                       peer-to-peer mint: you propose the price, the miner bot signs if within 1%
 //!   mwatt-net p2p-show                  the peer-to-peer vault this folder holds
 //!   mwatt-net p2p-send <address> <mwatt> send M-watt from it; usage fee to your fee box
-//!   mwatt-net p2p-settle <kas_usd>      after the term: 48 committee nodes sign, pay out at the median
+//!   mwatt-net p2p-settle <kas_usd>      after the term: 56 committee nodes sign, pay out at the median
 //!   mwatt-net p2p-close <kas_usd>       start an early close (the median must show backing <= 110%)
 //!   mwatt-net p2p-challenge <kas_usd>   cancel a started close with a newer round above 110%
 //!   mwatt-net p2p-finalize              after the 10-minute window: pay out at the close price
@@ -1759,14 +1759,23 @@ async fn main() {
                     if now < v.ends_at {
                         die(&format!("the term ends at DAA {}; now {now}", v.ends_at));
                     }
-                    let r =
-                        cov::committee_reports(&committee, v.ends_at, kas_price(&o, 1, usage), 48);
+                    let r = cov::committee_reports(
+                        &committee,
+                        v.ends_at,
+                        kas_price(&o, 1, usage),
+                        mwatt_covenant::p2p::QUORUM as usize,
+                    );
                     let (tx, _) = cov::build_p2p_payout(&k, &v, &u, &r, &keys, false)
                         .unwrap_or_else(|e| die(&e));
                     (tx, None, "settled at the committee median")
                 }
                 "p2p-close" => {
-                    let r = cov::committee_reports(&committee, round, kas_price(&o, 1, usage), 48);
+                    let r = cov::committee_reports(
+                        &committee,
+                        round,
+                        kas_price(&o, 1, usage),
+                        mwatt_covenant::p2p::QUORUM as usize,
+                    );
                     let (tx, _, n) = cov::build_p2p_close(&k, &v, &u, &r, &keys, round, &coins)
                         .unwrap_or_else(|e| die(&e));
                     (
@@ -1776,7 +1785,12 @@ async fn main() {
                     )
                 }
                 "p2p-challenge" => {
-                    let r = cov::committee_reports(&committee, round, kas_price(&o, 1, usage), 48);
+                    let r = cov::committee_reports(
+                        &committee,
+                        round,
+                        kas_price(&o, 1, usage),
+                        mwatt_covenant::p2p::QUORUM as usize,
+                    );
                     let (tx, _, n) = cov::build_p2p_challenge(&k, &v, &u, &r, &keys, round, &coins)
                         .unwrap_or_else(|e| die(&e));
                     (tx, Some(n), "close cancelled with a newer round")

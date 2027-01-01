@@ -207,12 +207,12 @@ fn spend(
 
 #[test]
 fn holder_settles_at_the_committees_median() {
-    assert!(run(&fair(48)).is_ok(), "{:?}", run(&fair(48)));
+    assert!(run(&fair(56)).is_ok(), "{:?}", run(&fair(56)));
 }
 
 #[test]
 fn miner_can_settle_too() {
-    let mut c = fair(48);
+    let mut c = fair(56);
     c.actor = miner();
     c.who = WHO_MINER;
     assert!(run(&c).is_ok());
@@ -225,49 +225,49 @@ fn all_64_nodes_can_be_counted() {
 
 #[test]
 fn nobody_else_can_settle() {
-    let mut c = fair(48);
+    let mut c = fair(56);
     c.actor = outsider();
     assert!(run(&c).is_err());
 }
 
 #[test]
-fn fewer_than_48_prices_is_refused() {
-    assert!(run(&fair(47)).is_err());
+fn fewer_than_56_prices_is_refused() {
+    assert!(run(&fair(55)).is_err());
 }
 
 #[test]
 fn not_before_the_term_ends() {
-    let mut c = fair(48);
+    let mut c = fair(56);
     c.lock_time = ENDS as u64 - 1;
     assert!(run(&c).is_err());
 }
 
 #[test]
 fn a_price_signed_for_another_round_is_refused() {
-    let mut c = fair(48);
-    c.reports = reports(48, 4_385_964_912, ENDS - 6_000);
+    let mut c = fair(56);
+    c.reports = reports(56, 4_385_964_912, ENDS - 6_000);
     assert!(run(&c).is_err());
 }
 
 #[test]
 fn one_node_cannot_be_counted_twice() {
-    let mut c = fair(48);
+    let mut c = fair(56);
     // node 0 signs a second price and is listed again (replacing node 47's entry)
-    let dup_price = c.reports[47].1;
-    c.reports[47] = (0, dup_price, nsig(0, ENDS, dup_price));
+    let dup_price = c.reports[55].1;
+    c.reports[55] = (0, dup_price, nsig(0, ENDS, dup_price));
     assert!(run(&c).is_err());
 }
 
 #[test]
 fn an_unsorted_list_is_refused() {
-    let mut c = fair(48);
+    let mut c = fair(56);
     c.reports.swap(10, 30);
     assert!(run(&c).is_err());
 }
 
 #[test]
 fn holder_cannot_be_underpaid() {
-    let mut c = fair(48);
+    let mut c = fair(56);
     c.holder_out -= 1;
     c.miner_out += 1;
     assert!(run(&c).is_err());
@@ -275,19 +275,19 @@ fn holder_cannot_be_underpaid() {
 
 #[test]
 fn payout_cannot_be_redirected() {
-    let mut c = fair(48);
+    let mut c = fair(56);
     c.holder_spk_key = x(&outsider());
     assert!(run(&c).is_err());
 }
 
 #[test]
 fn outliers_are_ignored_by_the_median() {
-    // 48 prices: 6 wildly high and 6 wildly low are all dropped (48 / 8 = 6 each side).
+    // 56 prices: 6 wildly high and 6 wildly low; the median ignores them.
     let base = 4_385_964_912;
-    let mut r: Vec<(usize, i64)> = (0..48).map(|i| (i, base)).collect();
+    let mut r: Vec<(usize, i64)> = (0..56).map(|i| (i, base)).collect();
     for i in 0..6 {
         r[i].1 = 1;
-        r[47 - i].1 = base * 10;
+        r[55 - i].1 = base * 10;
     }
     r.sort_by_key(|&(_, p)| p);
     let reps: Vec<(usize, i64, [u8; 64])> = r
@@ -296,7 +296,7 @@ fn outliers_are_ignored_by_the_median() {
         .collect();
     let prices: Vec<i64> = reps.iter().map(|x| x.1).collect();
     assert_eq!(settle_price(&prices), base);
-    let mut c = fair(48);
+    let mut c = fair(56);
     c.reports = reps;
     let owed = owed_at(&vault(), base);
     c.holder_out = owed;
@@ -317,7 +317,7 @@ fn closing_out(v: &P2pVault, round: i64, price: i64) -> Vec<TransactionOutput> {
 }
 
 fn dip_reports(round: i64) -> (Vec<(usize, i64, [u8; 64])>, i64) {
-    let r = reports(48, DIP, round);
+    let r = reports(56, DIP, round);
     let med = settle_price(&r.iter().map(|x| x.1).collect::<Vec<_>>());
     (r, med)
 }
@@ -347,7 +347,7 @@ fn a_dip_starts_an_early_close() {
 #[test]
 fn no_early_close_while_backing_is_fine() {
     let v = vault();
-    let r = reports(48, 4_385_964_912, R_DIP);
+    let r = reports(56, 4_385_964_912, R_DIP);
     let med = settle_price(&r.iter().map(|x| x.1).collect::<Vec<_>>());
     assert!(spend(
         &v,
@@ -476,7 +476,7 @@ fn a_newer_round_above_the_line_cancels_the_close() {
     let (_, med) = dip_reports(R_DIP);
     let v = vault().closing(R_DIP, med);
     let newer = R_DIP + 600;
-    let r = reports(48, 4_385_964_912, newer); // KAS recovered
+    let r = reports(56, 4_385_964_912, newer); // KAS recovered
     let out = vec![TransactionOutput::new(VAULT as u64, p2p_spk(&v.reopened()))];
     assert_eq!(
         spend(
@@ -501,7 +501,7 @@ fn a_challenge_needs_a_newer_round_that_is_really_above_the_line() {
     let out = vec![TransactionOutput::new(VAULT as u64, p2p_spk(&v.reopened()))];
     // an older round, even above the line
     let older = R_DIP - 600;
-    let r = reports(48, 4_385_964_912, older);
+    let r = reports(56, 4_385_964_912, older);
     assert!(spend(
         &v,
         &r,
@@ -550,7 +550,7 @@ fn an_outsider_cannot_close_or_challenge() {
 fn settlement_still_works_while_closing() {
     let (_, med) = dip_reports(R_DIP);
     let v = vault().closing(R_DIP, med);
-    let c = fair(48);
+    let c = fair(56);
     let price = settle_price(&c.reports.iter().map(|x| x.1).collect::<Vec<_>>());
     assert_eq!(
         spend(
@@ -750,7 +750,7 @@ fn only_the_holder_can_transfer() {
 #[test]
 fn the_new_holder_can_settle() {
     let v = vault().part(vault().units, x(&new_owner()));
-    let c = fair(48);
+    let c = fair(56);
     let price = settle_price(&c.reports.iter().map(|x| x.1).collect::<Vec<_>>());
     let owed = owed_at(&v, price).min(VAULT);
     let outs = vec![
@@ -780,7 +780,7 @@ fn attack_a_different_committee_cannot_price_the_vault() {
     // 64 other keys (say, nodes the settler runs) sign a friendlier price
     let fake: Vec<Keypair> = (0..COMMITTEE).map(|i| kp(1 + i as u8, 77)).collect();
     let fake_keys: Vec<[u8; 32]> = fake.iter().map(x).collect();
-    let mut r: Vec<(usize, i64, [u8; 64])> = (0..48)
+    let mut r: Vec<(usize, i64, [u8; 64])> = (0..56)
         .map(|i| {
             let p = 4_385_964_912 / 2;
             let s = Secp256k1::new()
@@ -790,7 +790,7 @@ fn attack_a_different_committee_cannot_price_the_vault() {
         })
         .collect();
     r.sort_by_key(|e| e.1);
-    let c = fair(48);
+    let c = fair(56);
     let utxo = UtxoEntry::new(VAULT as u64, p2p_spk(&vault()), 0, false, None);
     let _ = utxo;
     // same pushes as a settlement, but the fake keys blob
@@ -875,17 +875,17 @@ fn spend_with_keys(
 #[test]
 fn attack_slot_numbers_out_of_range() {
     for bad in [COMMITTEE, usize::MAX >> 1] {
-        let mut c = fair(48);
-        let p = c.reports[47].1;
-        c.reports[47] = (bad, p, nsig(47, ENDS, p));
+        let mut c = fair(56);
+        let p = c.reports[55].1;
+        c.reports[55] = (bad, p, nsig(55, ENDS, p));
         assert!(run(&c).is_err(), "slot {bad}");
     }
 }
 
 #[test]
 fn attack_claiming_more_prices_than_supplied() {
-    // 48 real entries but the count says 60: the empty slots can't pass a signature check
-    let c = fair(48);
+    // a junk extra signature among real ones is refused
+    let c = fair(56);
     let v = vault();
     let outs = vec![
         TransactionOutput::new(c.holder_out as u64, p2pk_spk(&x(&holder()))),
@@ -894,7 +894,7 @@ fn attack_claiming_more_prices_than_supplied() {
     let mut pushes = spend_pushes(&c.reports, &keys(), 0, &[0u8; 65], WHO_HOLDER, PATH_SETTLE);
     let _ = &mut pushes; // the builder always states the true count; a forged count is tested via 47/49
     let mut more = c.reports.clone();
-    more.push((48, c.reports[47].1, [0u8; 64])); // a 49th entry with a junk signature
+    more.push((56, c.reports[55].1, [0u8; 64])); // a 57th entry with a junk signature
     assert!(spend(
         &v,
         &more,
@@ -972,7 +972,7 @@ fn attack_finalize_an_open_vault() {
 #[test]
 fn attack_challenge_an_open_vault() {
     let v = vault();
-    let r = reports(48, 4_385_964_912, R_DIP);
+    let r = reports(56, 4_385_964_912, R_DIP);
     let out = vec![TransactionOutput::new(VAULT as u64, p2p_spk(&v.reopened()))];
     assert!(spend(
         &v,
@@ -989,7 +989,7 @@ fn attack_challenge_an_open_vault() {
 
 #[test]
 fn attack_holder_claims_to_be_the_miner() {
-    let mut c = fair(48);
+    let mut c = fair(56);
     c.who = WHO_MINER; // holder's signature presented as the miner's
     assert!(run(&c).is_err());
 }
@@ -1001,7 +1001,7 @@ fn edge_a_huge_price_never_locks_the_vault() {
     let mut v = vault();
     v.units = 1_000_000_000; // a million M-watt
     let p = 900_000_000_000_000; // KAS at ~$0.0000001
-    let r: Vec<(usize, i64, [u8; 64])> = (0..48).map(|i| (i, p, nsig(i, ENDS, p))).collect();
+    let r: Vec<(usize, i64, [u8; 64])> = (0..56).map(|i| (i, p, nsig(i, ENDS, p))).collect();
     let outs = vec![TransactionOutput::new(
         VAULT as u64,
         p2pk_spk(&x(&holder())),

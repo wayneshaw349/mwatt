@@ -2621,7 +2621,7 @@ mod p2p_flow_tests {
         assert_eq!(verify(&tx, &e), Ok(()));
         let mine = mine.unwrap();
         // term over: nodes sign the end round; each holder settles their own vault
-        let reports = committee_reports(&w.committee, w.vault.ends_at, w.price, 48);
+        let reports = committee_reports(&w.committee, w.vault.ends_at, w.price, 56);
         for (v, utxo, who) in [
             (theirs, at(&tx, 0, None), &w.friend),
             (mine, at(&tx, 1, None), &w.user),
@@ -2644,7 +2644,7 @@ mod p2p_flow_tests {
             &w.user,
             &w.vault,
             &w.vault_utxo,
-            &committee_reports(&w.committee, r1, dip, 48),
+            &committee_reports(&w.committee, r1, dip, 56),
             &w.keys,
             r1,
             &[coin(&w.user, 2, 10)],
@@ -2657,7 +2657,7 @@ mod p2p_flow_tests {
             &w.miner,
             &closing,
             &at(&tx, 0, None),
-            &committee_reports(&w.committee, r2, w.price, 48),
+            &committee_reports(&w.committee, r2, w.price, 56),
             &w.keys,
             r2,
             &[coin(&w.miner, 3, 10)],
@@ -2670,7 +2670,7 @@ mod p2p_flow_tests {
             &w.user,
             &open,
             &at(&tx2, 0, None),
-            &committee_reports(&w.committee, r3, dip, 48),
+            &committee_reports(&w.committee, r3, dip, 56),
             &w.keys,
             r3,
             &[coin(&w.user, 4, 10)],

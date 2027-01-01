@@ -53,9 +53,9 @@ pub const STATE_OPEN: i64 = 0;
 pub const STATE_CLOSING: i64 = 1;
 /// Committee size (slots) and how many signed prices a spend needs.
 pub const COMMITTEE: usize = 64;
-pub const QUORUM: i64 = 48;
+pub const QUORUM: i64 = 56;
 /// Largest network fee the miner's remainder may cover, in sompi.
-pub const FEE_MAX: i64 = 20_000_000;
+pub const FEE_MAX: i64 = 10_000_000;
 /// How long a started early close can be challenged: 10 minutes of DAA score.
 pub const CHALLENGE_WINDOW: i64 = 6_000;
 /// Early close when the vault is at or below this percent of what holders are owed.

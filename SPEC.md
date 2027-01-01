@@ -413,8 +413,10 @@ closing at/after the term end, finalizing or challenging an open vault, the hold
 miner, and rewriting terms (end, kWh price, committee, holder) in a transfer or close are all
 refused. **Bug found and fixed:** owed x price could overflow 64 bits if KAS collapsed, which would
 have made the vault impossible to spend; owed is now computed capped at the vault (the holder gets
-the whole vault) without overflow. Known small leak: on settlement the holder can shift up to
-`FEE_MAX - actual fee` (about 0.13 KAS) from the miner's remainder to themselves.
+the whole vault) without overflow. Tightened after the pass: **quorum 56 of 64** (a settler cherry-picking the friendliest prices
+moves the price about 0.04% instead of 0.07%) and **FEE_MAX 0.1 KAS** (a 56-signature settlement
+measures mass about 77,500, fee about 0.085 KAS, so the most a holder can shift from the miner's
+remainder is about 0.015 KAS).
 
 Build list: (1) peer-to-peer mint flow (miner co-signs through the offer's miner path; bot and
 CLI), (2) stake registry, (3) settlement from 48-of-64 node signatures with the trimmed mean,
