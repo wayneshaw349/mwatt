@@ -9,3 +9,6 @@ mwatt-testnet-node.txt
 
 # downloaded price data (local tests only)
 kas_*.json
+mwatt-trade-*.txt
+mwatt-node-*-prices.txt
+mwatt-nodes.txt

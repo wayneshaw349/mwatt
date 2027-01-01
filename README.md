@@ -140,3 +140,15 @@ mwatt-net watch --nodes mwatt-nodes.txt       # holder's wallet watcher (same, n
 reports in the bot itself from the exchange price, and `--price <kas_usd>` skips the exchanges
 for offline tests. Bots settle the moment the term ends so the 56-of-64 path is always used; if
 fewer than 56 nodes answer they retry each 10 s, and after 24 h settle with 33.
+
+## Peer-to-peer trades (replaces the pool for P2P vaults)
+
+```
+seller:  mwatt-net p2p-sell 40 3          # offer 40 M-watt for 3 KAS -> mwatt-trade-offer.txt
+buyer:   mwatt-net p2p-buy mwatt-trade-offer.txt      # signs the buyer's KAS -> mwatt-trade-proposal.txt
+seller:  mwatt-net p2p-accept mwatt-trade-proposal.txt  # checks price and split, signs, submits
+```
+
+One transaction: the buyer's KAS reaches the seller and the M-watt reaches the buyer together, or
+neither happens. The buyer pays the usage fee (to the miner's fee box, found on chain) and the
+network fee.

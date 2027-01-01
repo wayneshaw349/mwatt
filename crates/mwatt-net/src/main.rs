@@ -16,6 +16,9 @@
 //!                                       peer-to-peer mint: you propose the price, the miner bot signs if within 1%
 //!   mwatt-net p2p-show                  the peer-to-peer vault this folder holds
 //!   mwatt-net p2p-send <address> <mwatt> send M-watt from it; usage fee to your fee box
+//!   mwatt-net p2p-sell <mwatt> <kas>    offer part of your vault; writes mwatt-trade-offer.txt for the buyer
+//!   mwatt-net p2p-buy <offer file>      buyer: build the trade, sign your KAS; writes mwatt-trade-proposal.txt
+//!   mwatt-net p2p-accept <proposal>     seller: check it pays your price, sign, submit (atomic)
 //!   mwatt-net p2p-settle <kas_usd>      after the term: 56 committee nodes sign, pay out at the median
 //!   mwatt-net p2p-close <kas_usd>       start an early close (the median must show backing <= 110%)
 //!   mwatt-net p2p-challenge <kas_usd>   cancel a started close with a newer round above 110%
@@ -609,6 +612,73 @@ async fn node_loop(o: &Opts, index: usize, port: u16) {
         }
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
     }
+}
+
+const OFFER_FILE: &str = "mwatt-trade-offer.txt";
+const PROPOSAL_FILE: &str = "mwatt-trade-proposal.txt";
+
+/// Vault fields in the order the trade files carry them.
+fn vault_line(v: &mwatt_covenant::p2p::P2pVault) -> String {
+    format!(
+        "{} {} {} {} {} {} {} {} {} {} {}",
+        v.units,
+        v.kwh_micro_usd,
+        v.ends_at,
+        v.opened_at,
+        v.state,
+        v.close_round,
+        v.close_price,
+        v.fee_per_transfer,
+        hex::encode(v.holder_key),
+        hex::encode(v.miner_key),
+        hex::encode(v.committee_hash)
+    )
+}
+fn vault_from(f: &[&str]) -> mwatt_covenant::p2p::P2pVault {
+    let n = |i: usize| {
+        f.get(i)
+            .and_then(|x| x.parse::<i64>().ok())
+            .unwrap_or_else(|| die("trade file is damaged"))
+    };
+    let k = |i: usize| -> [u8; 32] {
+        f.get(i)
+            .and_then(|x| hex::decode(x).ok())
+            .and_then(|b| b.try_into().ok())
+            .unwrap_or_else(|| die("trade file is damaged"))
+    };
+    mwatt_covenant::p2p::P2pVault {
+        units: n(0),
+        kwh_micro_usd: n(1),
+        ends_at: n(2),
+        opened_at: n(3),
+        state: n(4),
+        close_round: n(5),
+        close_price: n(6),
+        fee_per_transfer: n(7),
+        holder_key: k(8),
+        miner_key: k(9),
+        committee_hash: k(10),
+    }
+}
+
+/// The miner's fee box, found on chain from the miner's key (anyone can deposit into it).
+async fn find_feebox(c: &KaspaRpcClient, o: &Opts, miner: &[u8; 32]) -> cov::Utxo {
+    let spk = mwatt_covenant::feebox::feebox_spk(miner);
+    let hash = &spk.script()[2..34];
+    let prefix = if o.net == 10 || o.net == 12 {
+        Prefix::Testnet
+    } else {
+        Prefix::Mainnet
+    };
+    let a = Address::new(prefix, Version::ScriptHash, hash);
+    utxos_of(c, &a)
+        .await
+        .into_iter()
+        .filter(|u| u.1.script_public_key == spk)
+        .max_by_key(|u| u.1.amount)
+        .unwrap_or_else(|| {
+            die("the miner's fee box is not on chain - the miner runs `feebox-create` first")
+        })
 }
 
 async fn daa_now(c: &KaspaRpcClient) -> i64 {
@@ -2000,6 +2070,137 @@ async fn main() {
                 "sent {:.3} M-watt; usage fee {:.6} KAS to your fee box - tx {id}",
                 units as f64 / 1000.0,
                 mwatt_covenant::p2p::usage_fee(&v, units) as f64 / 1e8
+            );
+        }
+        Some("p2p-sell") => {
+            // seller: offer part of this folder's vault for a KAS price; writes a file for the buyer
+            let usage = "p2p-sell <mwatt> <kas>";
+            let units = (f64_arg(&o, 1, usage) * 1000.0).round() as i64;
+            let price = (f64_arg(&o, 2, usage) * SOMPI as f64).round() as u64;
+            let (v, u) = load_p2p();
+            if units <= 0 || units > v.units {
+                die("sell between 0 and all of your vault's M-watt");
+            }
+            let line = format!(
+                "{} {} {} {units} {price} {}\n",
+                hex::encode(u.0.transaction_id.as_bytes()),
+                u.0.index,
+                u.1.amount,
+                vault_line(&v)
+            );
+            fs::write(OFFER_FILE, line).unwrap_or_else(|e| die(&format!("{e}")));
+            state_set(&[
+                ("sell_units", units.to_string()),
+                ("sell_price", price.to_string()),
+            ]);
+            println!(
+                "offer written to {OFFER_FILE}: {:.3} M-watt for {:.4} KAS",
+                units as f64 / 1000.0,
+                price as f64 / 1e8
+            );
+            println!("give that file to the buyer; they run `mwatt-net p2p-buy {OFFER_FILE}`");
+        }
+        Some("p2p-buy") => {
+            // buyer: read the offer, build the trade, sign your KAS; writes a file back for the seller
+            let t = fs::read_to_string(o.args.get(1).map(String::as_str).unwrap_or(OFFER_FILE))
+                .unwrap_or_else(|_| die("p2p-buy <offer file>"));
+            let f: Vec<&str> = t.split_whitespace().collect();
+            if f.len() != 16 {
+                die("offer file is damaged");
+            }
+            let n = |i: usize| {
+                f[i].parse::<u64>()
+                    .unwrap_or_else(|_| die("offer file is damaged"))
+            };
+            let v = vault_from(&f[5..]);
+            let u = (
+                TransactionOutpoint::new(hash_of(f[0]), n(1) as u32),
+                UtxoEntry::new(n(2), mwatt_covenant::p2p::p2p_spk(&v), 0, false, None),
+            );
+            let (units, price) = (n(3) as i64, n(4));
+            let k = load_key();
+            let c = connect(&o).await;
+            let coins = utxos_of(&c, &address_of(&k)).await;
+            let fb = find_feebox(&c, &o, &v.miner_key).await;
+            let (mut tx, e) = cov::trade_propose(&k, &v, &u, units, price, &coins, &fb)
+                .unwrap_or_else(|e| die(&e));
+            tx.finalize();
+            let blob = hex::encode(borsh::to_vec(&(tx.clone(), e)).unwrap());
+            fs::write(
+                PROPOSAL_FILE,
+                format!("{} {units} {blob}\n", hex::encode(cov::xonly(&k))),
+            )
+            .unwrap_or_else(|e| die(&format!("{e}")));
+            // the new vault is yours once the seller accepts (same transaction id)
+            save_p2p(
+                &v.part(units, cov::xonly(&k)),
+                tx.id(),
+                0,
+                tx.outputs[0].value,
+            );
+            println!(
+                "proposal written to {PROPOSAL_FILE}: {:.4} KAS + usage fee {:.6} KAS for {:.3} M-watt",
+                price as f64 / 1e8,
+                mwatt_covenant::p2p::usage_fee(&v, units) as f64 / 1e8,
+                units as f64 / 1000.0
+            );
+            println!(
+                "give it to the seller; once they run `p2p-accept`, the vault is yours (tx {})",
+                tx.id()
+            );
+        }
+        Some("p2p-accept") => {
+            // seller: check the buyer's proposal against your offer, sign, and submit
+            let t = fs::read_to_string(o.args.get(1).map(String::as_str).unwrap_or(PROPOSAL_FILE))
+                .unwrap_or_else(|_| die("p2p-accept <proposal file>"));
+            let f: Vec<&str> = t.split_whitespace().collect();
+            let to: [u8; 32] = f
+                .first()
+                .and_then(|x| hex::decode(x).ok())
+                .and_then(|b| b.try_into().ok())
+                .unwrap_or_else(|| die("proposal file is damaged"));
+            let units: i64 = f
+                .get(1)
+                .and_then(|x| x.parse().ok())
+                .unwrap_or_else(|| die("proposal file is damaged"));
+            let (tx, e): (Transaction, Vec<UtxoEntry>) = f
+                .get(2)
+                .and_then(|x| hex::decode(x).ok())
+                .and_then(|b| borsh::from_slice(&b).ok())
+                .unwrap_or_else(|| die("proposal file is damaged"));
+            let k = load_key();
+            let (v, u) = load_p2p();
+            if tx.inputs.first().map(|i| i.previous_outpoint) != Some(u.0) {
+                die("this proposal is not for your current vault");
+            }
+            let min_price: u64 = need("sell_price")
+                .parse()
+                .unwrap_or_else(|_| die("run `p2p-sell` first"));
+            let max_units: i64 = need("sell_units")
+                .parse()
+                .unwrap_or_else(|_| die("run `p2p-sell` first"));
+            let signed = cov::trade_accept(&k, &v, tx, e, to, units, min_price, max_units)
+                .unwrap_or_else(|e| die(&e));
+            let c = connect(&o).await;
+            let id = c
+                .submit_transaction(RpcTransaction::from(&signed), false)
+                .await
+                .unwrap_or_else(|e| die(&format!("node refused: {e}")));
+            if units < v.units {
+                save_p2p(
+                    &v.part(v.units - units, v.holder_key),
+                    id,
+                    1,
+                    signed.outputs[1].value,
+                );
+            } else {
+                state_set(&[("p2p_tx", String::new())]);
+            }
+            state_set(&[("sell_units", String::new()), ("sell_price", String::new())]);
+            println!(
+                "sold {:.3} M-watt for {:.4} KAS - tx {id}",
+                units as f64 / 1000.0,
+                min_price as f64 / 1e8
             );
         }
         Some("p2p-settle") | Some("p2p-close") | Some("p2p-challenge") | Some("p2p-finalize") => {

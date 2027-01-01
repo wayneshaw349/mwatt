@@ -2833,6 +2833,11 @@ mod p2p_flow_tests {
         )
         .unwrap();
         let to = xonly(&w.friend);
+        // the proposal survives the file between the two folders
+        let blob = borsh::to_vec(&(tx.clone(), e.clone())).unwrap();
+        let (tx, e): (Transaction, Vec<UtxoEntry>) = borsh::from_slice(&blob).unwrap();
+        let mut proposed = tx.clone();
+        proposed.finalize();
         let signed = trade_accept(
             &w.user,
             &w.vault,
@@ -2845,6 +2850,8 @@ mod p2p_flow_tests {
         )
         .unwrap();
         assert_eq!(verify(&signed, &e), Ok(()));
+        // same id before and after the seller signs, so the buyer knows where the vault will be
+        assert_eq!(proposed.id(), signed.id());
         // the seller refuses: too little KAS, more units than offered, or not their vault
         assert!(trade_accept(
             &w.user,
