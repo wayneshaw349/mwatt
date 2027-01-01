@@ -807,3 +807,30 @@ fn early_close_is_refused_after_the_term() {
     )
     .is_err());
 }
+
+#[test]
+fn a_kas_collapse_cannot_lock_the_vault() {
+    // KAS at a billionth of a cent: owed x price would overflow 64 bits. The script now caps owed
+    // at the vault, so holders still take their pro-rata share instead of the spend failing.
+    let w = world();
+    let alice = key(1);
+    let p = i64::MAX / 4;
+    let d = w.terms.ends_at;
+    let v0 = vault_amount(&w);
+    let share = v0 * 30_000 / 100_000;
+    assert_eq!(
+        redeem(
+            &w,
+            100_000,
+            v0,
+            &[(&alice, 30_000)],
+            p,
+            d,
+            d as u64,
+            share,
+            Second::Vault(70_000, v0 - share - 10_000),
+            false
+        ),
+        Ok(())
+    );
+}

@@ -66,6 +66,35 @@ pub struct MultiVaultTerms {
     pub term_fee: i64,
 }
 
+/// `p1 uk -> min(p1 * uk / 1000, vault)` without overflowing: if `p1 > vault * 1000 / uk` the
+/// product is known to exceed the vault, so the vault amount is used directly. (A KAS collapse
+/// makes `p1` huge; an unchecked multiply would fail the script and lock the vault.)
+fn mul_owed_capped(
+    b: &mut ScriptBuilder,
+) -> Result<(), kaspa_txscript::script_builder::ScriptBuilderError> {
+    b.add_op(OpDup)?.add_i64(0)?.add_op(OpGreaterThan)?;
+    b.add_op(OpIf)?;
+    b.add_op(OpTxInputIndex)?
+        .add_op(OpTxInputAmount)?
+        .add_i64(1000)?
+        .add_op(OpMul)?;
+    b.add_i64(1)?.add_op(OpPick)?.add_op(OpDiv)?;
+    b.add_i64(2)?.add_op(OpPick)?.add_op(OpLessThan)?;
+    b.add_op(OpElse)?.add_i64(0)?.add_op(OpEndIf)?;
+    b.add_op(OpIf)?;
+    b.add_op(OpDrop)?
+        .add_op(OpDrop)?
+        .add_op(OpTxInputIndex)?
+        .add_op(OpTxInputAmount)?;
+    b.add_op(OpElse)?;
+    b.add_op(OpMul)?.add_i64(1000)?.add_op(OpDiv)?;
+    b.add_op(OpTxInputIndex)?
+        .add_op(OpTxInputAmount)?
+        .add_op(OpMin)?;
+    b.add_op(OpEndIf)?;
+    Ok(())
+}
+
 fn spk_bytes(spk: &ScriptPublicKey) -> Vec<u8> {
     spk.version()
         .to_be_bytes()
@@ -153,7 +182,7 @@ fn rest_with_len(
     b.add_i64(1)?.add_op(OpPick)?;
     field(&mut b, 0)?;
     b.add_op(OpMul)?.add_i64(1000)?.add_op(OpDiv)?;
-    b.add_op(OpMul)?.add_i64(1000)?.add_op(OpDiv)?;
+    mul_owed_capped(&mut b)?;
     //   x = vault - keep - FEE_MAX > 0
     b.add_op(OpTxInputIndex)?
         .add_op(OpTxInputAmount)?
@@ -283,12 +312,8 @@ fn rest_with_len(
         .add_op(OpAdd)?;
     b.add_op(OpTxInputScriptSigSubstr)?.add_op(OpBin2Num)?;
     field(&mut b, 0)?;
-    b.add_op(OpMul)?
-        .add_i64(1000)?
-        .add_op(OpDiv)?
-        .add_op(OpMul)?
-        .add_i64(1000)?
-        .add_op(OpDiv)?;
+    b.add_op(OpMul)?.add_i64(1000)?.add_op(OpDiv)?;
+    mul_owed_capped(&mut b)?;
     //   vault x 100 <= owed_all x 110
     b.add_i64(110)?.add_op(OpMul)?;
     b.add_op(OpTxInputIndex)?
@@ -350,7 +375,7 @@ fn rest_with_len(
     b.add_i64(1)?.add_op(OpPick)?;
     field(&mut b, 0)?;
     b.add_op(OpMul)?.add_i64(1000)?.add_op(OpDiv)?;
-    b.add_op(OpMul)?.add_i64(1000)?.add_op(OpDiv)?;
+    mul_owed_capped(&mut b)?;
     // share = vault * B / O ; pay = min(owed, share)
     b.add_op(OpTxInputIndex)?.add_op(OpTxInputAmount)?;
     b.add_op(OpDup)?
