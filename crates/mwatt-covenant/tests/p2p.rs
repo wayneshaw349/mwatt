@@ -43,12 +43,14 @@ fn keys() -> Vec<[u8; 32]> {
 }
 fn vault() -> P2pVault {
     P2pVault {
-        value_micro_usd: 4_500_000, // $4.50 of kWh value
+        units: 100_000,        // 100 M-watt
+        kwh_micro_usd: 45_000, // $0.045 per kWh: $4.50 of kWh value
         ends_at: ENDS,
         opened_at: OPENED,
         state: STATE_OPEN,
         close_round: 0,
         close_price: 0,
+        fee_per_transfer: 5_500_000, // 0.055 KAS full usage fee
         holder_key: x(&holder()),
         miner_key: x(&miner()),
         committee_hash: committee_hash(&keys()),
@@ -86,7 +88,7 @@ fn fair(m: usize) -> Case {
     let r = reports(m, 4_385_964_912, ENDS);
     let prices: Vec<i64> = r.iter().map(|x| x.1).collect();
     let price = settle_price(&prices);
-    let owed = (price / 1000) * vault().value_micro_usd / 1000;
+    let owed = owed_at(&vault(), price);
     Case {
         reports: r,
         actor: holder(),
@@ -296,7 +298,7 @@ fn outliers_are_ignored_by_the_median() {
     assert_eq!(settle_price(&prices), base);
     let mut c = fair(48);
     c.reports = reps;
-    let owed = (base / 1000) * vault().value_micro_usd / 1000;
+    let owed = owed_at(&vault(), base);
     c.holder_out = owed;
     c.miner_out = VAULT - owed - FEE_MAX;
     assert!(run(&c).is_ok());
@@ -559,6 +561,211 @@ fn settlement_still_works_while_closing() {
             WHO_HOLDER,
             PATH_SETTLE,
             payout_outs(&v, price),
+            ENDS as u64
+        )
+        .map(|_| ()),
+        Ok(())
+    );
+}
+
+// ---------------- transfers with the usage fee ----------------
+
+fn feebox_io(fee: u64) -> (UtxoEntry, TransactionOutput) {
+    let spk = mwatt_covenant::feebox::feebox_spk(&x(&miner()));
+    (
+        UtxoEntry::new(KAS as u64, spk.clone(), 0, false, None),
+        TransactionOutput::new(KAS as u64 + fee, spk),
+    )
+}
+
+/// Spend the vault (input 0) plus the miner's fee box (last input, deposit) with `outputs`.
+fn transfer_tx(
+    v: &P2pVault,
+    to: [u8; 32],
+    units: i64,
+    signer: &Keypair,
+    outputs: Vec<TransactionOutput>,
+) -> Result<(), String> {
+    let utxo = UtxoEntry::new(VAULT as u64, p2p_spk(v), 0, false, None);
+    let (fb_in, _) = feebox_io(0);
+    let fb_sig = pay_to_script_hash_signature_script(
+        mwatt_covenant::feebox::feebox_redeem(&x(&miner())),
+        mwatt_covenant::feebox::deposit_pushes(),
+    )
+    .unwrap();
+    let placeholder =
+        pay_to_script_hash_signature_script(p2p_redeem(v), transfer_pushes(&to, units, &[0u8; 65]))
+            .unwrap();
+    let budget = settle_budget(&placeholder);
+    let mut inputs = vec![
+        TransactionInput::new_with_compute_budget(
+            TransactionOutpoint::new(Default::default(), 0),
+            vec![],
+            0,
+            budget,
+        ),
+        TransactionInput::new_with_compute_budget(
+            TransactionOutpoint::new(Default::default(), 1),
+            fb_sig.clone(),
+            0,
+            mwatt_covenant::exec::budget(&fb_sig),
+        ),
+    ];
+    let entries = vec![utxo.clone(), fb_in.clone()];
+    let tx0 = Transaction::new(
+        1,
+        inputs.clone(),
+        outputs.clone(),
+        0,
+        Default::default(),
+        0,
+        vec![],
+    );
+    let mtx = MutableTransaction::with_entries(tx0, entries.clone());
+    let reused = SigHashReusedValuesUnsync::new();
+    let h = calc_schnorr_signature_hash(&mtx.as_verifiable(), 0, SIG_HASH_ALL, &reused);
+    let mut sig = Secp256k1::new()
+        .sign_schnorr_no_aux_rand(&Message::from_digest(h.as_bytes()), signer)
+        .serialize()
+        .to_vec();
+    sig.push(SIG_HASH_ALL.to_u8());
+    inputs[0].signature_script =
+        pay_to_script_hash_signature_script(p2p_redeem(v), transfer_pushes(&to, units, &sig))
+            .unwrap();
+    let tx = Transaction::new(1, inputs.clone(), outputs, 0, Default::default(), 0, vec![]);
+    let ptx = PopulatedTransaction::new(&tx, entries.clone());
+    for i in 0..2 {
+        let cache = Cache::new(10);
+        let reused = SigHashReusedValuesUnsync::new();
+        let limit = if i == 0 {
+            kaspa_consensus_core::tx::ComputeCommit::from(
+                kaspa_consensus_core::mass::ComputeBudget::from(budget),
+            )
+            .allowed_script_units()
+        } else {
+            mwatt_covenant::exec::limit(&inputs[1])
+        };
+        let mut vm = TxScriptEngine::from_transaction_input_with_script_units_limit(
+            &ptx,
+            &inputs[i],
+            i,
+            &entries[i],
+            EngineCtx::new(&cache).with_reused(&reused),
+            Default::default(),
+            limit,
+        );
+        vm.execute().map_err(|e| format!("input {i}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn new_owner() -> Keypair {
+    kp(203, 1)
+}
+
+#[test]
+fn holder_sends_part_of_a_vault_and_pays_the_usage_fee() {
+    let v = vault();
+    let moved = 40_000; // 40 M-watt -> 1 tenth of the fee
+    let share = VAULT * moved / v.units;
+    let fee = usage_fee(&v, moved) as u64;
+    assert_eq!(fee, 550_000);
+    let (_, fb_out) = feebox_io(fee);
+    let outs = vec![
+        TransactionOutput::new(share as u64, p2p_spk(&v.part(moved, x(&new_owner())))),
+        TransactionOutput::new(
+            (VAULT - share) as u64,
+            p2p_spk(&v.part(v.units - moved, x(&holder()))),
+        ),
+        fb_out,
+    ];
+    assert_eq!(
+        transfer_tx(&v, x(&new_owner()), moved, &holder(), outs),
+        Ok(())
+    );
+}
+
+#[test]
+fn holder_sends_the_whole_vault() {
+    let v = vault();
+    let fee = usage_fee(&v, v.units) as u64; // 100 M-watt -> 1 tenth
+    let (_, fb_out) = feebox_io(fee);
+    let outs = vec![
+        TransactionOutput::new(VAULT as u64, p2p_spk(&v.part(v.units, x(&new_owner())))),
+        fb_out,
+    ];
+    assert_eq!(
+        transfer_tx(&v, x(&new_owner()), v.units, &holder(), outs),
+        Ok(())
+    );
+}
+
+#[test]
+fn the_usage_fee_must_be_paid() {
+    let v = vault();
+    let moved = 40_000;
+    let share = VAULT * moved / v.units;
+    let (_, fb_out) = feebox_io(usage_fee(&v, moved) as u64 - 1);
+    let outs = vec![
+        TransactionOutput::new(share as u64, p2p_spk(&v.part(moved, x(&new_owner())))),
+        TransactionOutput::new(
+            (VAULT - share) as u64,
+            p2p_spk(&v.part(v.units - moved, x(&holder()))),
+        ),
+        fb_out,
+    ];
+    assert!(transfer_tx(&v, x(&new_owner()), moved, &holder(), outs).is_err());
+}
+
+#[test]
+fn a_transfer_cannot_skim_the_backing() {
+    let v = vault();
+    let moved = 40_000;
+    let share = VAULT * moved / v.units;
+    let (_, fb_out) = feebox_io(usage_fee(&v, moved) as u64);
+    let outs = vec![
+        TransactionOutput::new(share as u64 - 1, p2p_spk(&v.part(moved, x(&new_owner())))),
+        TransactionOutput::new(
+            (VAULT - share) as u64,
+            p2p_spk(&v.part(v.units - moved, x(&holder()))),
+        ),
+        fb_out,
+    ];
+    assert!(transfer_tx(&v, x(&new_owner()), moved, &holder(), outs).is_err());
+}
+
+#[test]
+fn only_the_holder_can_transfer() {
+    let v = vault();
+    let fee = usage_fee(&v, v.units) as u64;
+    let (_, fb_out) = feebox_io(fee);
+    let outs = vec![
+        TransactionOutput::new(VAULT as u64, p2p_spk(&v.part(v.units, x(&new_owner())))),
+        fb_out,
+    ];
+    assert!(transfer_tx(&v, x(&new_owner()), v.units, &miner(), outs.clone()).is_err());
+    assert!(transfer_tx(&v, x(&new_owner()), v.units, &outsider(), outs).is_err());
+}
+
+#[test]
+fn the_new_holder_can_settle() {
+    let v = vault().part(vault().units, x(&new_owner()));
+    let c = fair(48);
+    let price = settle_price(&c.reports.iter().map(|x| x.1).collect::<Vec<_>>());
+    let owed = owed_at(&v, price).min(VAULT);
+    let outs = vec![
+        TransactionOutput::new(owed as u64, p2pk_spk(&x(&new_owner()))),
+        TransactionOutput::new((VAULT - owed - FEE_MAX) as u64, p2pk_spk(&x(&miner()))),
+    ];
+    assert_eq!(
+        spend(
+            &v,
+            &c.reports,
+            0,
+            &new_owner(),
+            WHO_HOLDER,
+            PATH_SETTLE,
+            outs,
             ENDS as u64
         )
         .map(|_| ()),

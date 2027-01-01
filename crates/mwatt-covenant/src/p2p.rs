@@ -21,12 +21,19 @@
 //!   nodes sign every round and the other side brings a newer one.
 //! * **3 finalize** (closing), after CLTV(r + `CHALLENGE_WINDOW`) with no successful challenge: pay
 //!   out at the stored price.
+//! * **4 transfer** (open, holder only): move `k` of the vault's units to a new holder key. Output 0 is
+//!   a vault for the new holder with those units and their pro-rata share of the KAS; if units remain,
+//!   output 1 is the rest for the old holder. The **usage fee** (the fee fixed at mint, one tenth per
+//!   100 M-watt moved, all of it from 1,000 M-watt) goes to the miner's fee box: the last input and the
+//!   last output, gaining at least the fee. (For this path the `keys` push carries the new holder's key
+//!   and `r` the units moved.)
 //!
-//! Payout: output 0 pays the holder at least `min(owed, vault)`, `owed = price x value`; output 1
+//! Payout: output 0 pays the holder at least `min(owed, vault)`, `owed = price x units x kWh price`; output 1
 //! pays the miner the rest minus at most `FEE_MAX` of network fee.
 //!
-//! Redeem script: `<VALUE8> <ENDS8> <OPENED8> <STATE8> <CR8> <CP8> <HOLDER_KEY32> <MINER_KEY32>
-//! <COMMITTEE_HASH32> BODY` (STATE 0 = open, 1 = closing; CR/CP = the closing round and price).
+//! Redeem script: `<UNITS8> <KWH8> <ENDS8> <OPENED8> <STATE8> <CR8> <CP8> <FEE8> <HOLDER_KEY32>
+//! <MINER_KEY32> <COMMITTEE_HASH32> BODY` (units = thousandths of an M-watt; KWH = kWh price in
+//! micro-dollars; FEE = the full usage fee in sompi) (STATE 0 = open, 1 = closing; CR/CP = the closing round and price).
 
 use kaspa_consensus_core::tx::ScriptPublicKey;
 use kaspa_txscript::opcodes::codes::*;
@@ -37,6 +44,9 @@ pub const PATH_SETTLE: i64 = 0;
 pub const PATH_CLOSE: i64 = 1;
 pub const PATH_CHALLENGE: i64 = 2;
 pub const PATH_FINALIZE: i64 = 3;
+pub const PATH_TRANSFER: i64 = 4;
+/// The usage fee rises one tenth per this many units moved (100 M-watt).
+pub const FEE_STEP_UNITS: i64 = 100_000;
 pub const WHO_HOLDER: i64 = 0;
 pub const WHO_MINER: i64 = 1;
 pub const STATE_OPEN: i64 = 0;
@@ -50,13 +60,15 @@ pub const FEE_MAX: i64 = 20_000_000;
 pub const CHALLENGE_WINDOW: i64 = 6_000;
 /// Early close when the vault is at or below this percent of what holders are owed.
 pub const CLOSE_AT_PCT: i64 = 110;
-/// Header bytes: six 8-byte fields (9 each) and three 32-byte keys (33 each).
-const HDR: usize = 6 * 9 + 3 * 33;
+/// Header bytes: eight 8-byte fields (9 each) and three 32-byte keys (33 each).
+const HDR: usize = 8 * 9 + 3 * 33;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct P2pVault {
-    /// Holder's kWh value in micro-dollars, fixed at mint.
-    pub value_micro_usd: i64,
+    /// Units held (thousandths of an M-watt).
+    pub units: i64,
+    /// The term's kWh price in micro-dollars, fixed at mint.
+    pub kwh_micro_usd: i64,
     /// DAA score at which the term ends (a round boundary; nodes sign this round).
     pub ends_at: i64,
     /// DAA score at which the vault opened (no earlier price can close it).
@@ -64,6 +76,8 @@ pub struct P2pVault {
     pub state: i64,
     pub close_round: i64,
     pub close_price: i64,
+    /// Full usage fee in sompi per transfer (smaller transfers pay their share), fixed at mint.
+    pub fee_per_transfer: i64,
     pub holder_key: [u8; 32],
     pub miner_key: [u8; 32],
     /// blake2b of the 64 committee keys, concatenated in slot order.
@@ -107,7 +121,14 @@ pub fn node_message(round: i64, price: i64) -> [u8; 32] {
 
 /// KAS owed the holder at `price` (sompi per USD), exactly as the script computes it.
 pub fn owed_at(v: &P2pVault, price: i64) -> i64 {
-    (price / 1000) * v.value_micro_usd / 1000
+    (price / 1000) * (v.units * v.kwh_micro_usd / 1000) / 1000
+}
+
+/// Usage fee (sompi) for moving `units`: one tenth of the full fee per 100 M-watt, all of it from
+/// 1,000 M-watt.
+pub fn usage_fee(v: &P2pVault, units: i64) -> i64 {
+    let tenths = ((units + FEE_STEP_UNITS - 1) / FEE_STEP_UNITS).min(10);
+    v.fee_per_transfer * tenths / 10
 }
 
 struct S {
@@ -302,14 +323,21 @@ fn median_of_reports(s: &mut S, r_name: &str) -> Result<(), ScriptBuilderError> 
     Ok(())
 }
 
+/// owed = (price / 1000) * (units * kwh / 1000) / 1000, pushed as `out`.
+fn push_owed(s: &mut S, price_name: &str, out: &str) -> Result<(), ScriptBuilderError> {
+    s.pick(price_name)?.num(1000)?.op(OpDiv, 2, 1, "o")?;
+    s.pick("units")?
+        .pick("kwh")?
+        .op(OpMul, 2, 1, "uk")?
+        .num(1000)?
+        .op(OpDiv, 2, 1, "uk")?;
+    s.op(OpMul, 2, 1, "o")?.num(1000)?.op(OpDiv, 2, 1, out)?;
+    Ok(())
+}
+
 /// Pay out at price `price_name`: holder first, miner the rest.
 fn payout(s: &mut S, price_name: &str) -> Result<(), ScriptBuilderError> {
-    s.pick(price_name)?
-        .num(1000)?
-        .op(OpDiv, 2, 1, "o")?
-        .pick("value")?
-        .op(OpMul, 2, 1, "o")?;
-    s.num(1000)?.op(OpDiv, 2, 1, "owed")?;
+    push_owed(s, price_name, "owed")?;
     s.num(0)?.op(OpTxInputAmount, 1, 1, "amt")?;
     s.pick("owed")?.pick("amt")?.op(OpMin, 2, 1, "paid")?;
     s.num(0)?
@@ -341,15 +369,8 @@ fn payout(s: &mut S, price_name: &str) -> Result<(), ScriptBuilderError> {
 
 /// Backing test at "med": pushes 1 if the vault is at or below CLOSE_AT_PCT of what holders are owed.
 fn at_or_below_close_line(s: &mut S) -> Result<(), ScriptBuilderError> {
-    s.pick("med")?
-        .num(1000)?
-        .op(OpDiv, 2, 1, "o")?
-        .pick("value")?
-        .op(OpMul, 2, 1, "o")?;
-    s.num(1000)?
-        .op(OpDiv, 2, 1, "ow")?
-        .num(CLOSE_AT_PCT)?
-        .op(OpMul, 2, 1, "line")?;
+    push_owed(s, "med", "ow")?;
+    s.num(CLOSE_AT_PCT)?.op(OpMul, 2, 1, "line")?;
     s.num(0)?
         .op(OpTxInputAmount, 1, 1, "amt")?
         .num(100)?
@@ -358,27 +379,33 @@ fn at_or_below_close_line(s: &mut S) -> Result<(), ScriptBuilderError> {
     Ok(())
 }
 
-/// Output 0 must be this vault with STATE/CR/CP = the three named items, at least our KAS.
-fn expect_same_vault(
+/// Output `out` must be this vault with UNITS/STATE/CR/CP/HOLDER = the named items (the rest
+/// unchanged), holding at least the amount named `min_amt`.
+#[allow(clippy::too_many_arguments)]
+fn expect_vault(
     s: &mut S,
+    out: i64,
+    units: &str,
     state: &str,
     cr: &str,
     cp: &str,
+    holder: &str,
+    min_amt: &str,
     own_len: usize,
 ) -> Result<(), ScriptBuilderError> {
     s.data(&[0x08])?;
-    s.pick("value")?
+    s.pick(units)?
         .num(8)?
         .op(OpNum2Bin, 2, 1, "x")?
         .op(OpCat, 2, 1, "new")?;
-    for f in ["endsn", "openedn", state, cr, cp] {
+    for f in ["kwh", "endsn", "openedn", state, cr, cp, "fee"] {
         s.data(&[0x08])?.op(OpCat, 2, 1, "new")?;
         s.pick(f)?
             .num(8)?
             .op(OpNum2Bin, 2, 1, "x")?
             .op(OpCat, 2, 1, "new")?;
     }
-    for k in ["hk", "mk", "ch"] {
+    for k in [holder, "mk", "ch"] {
         s.data(&[0x20])?.op(OpCat, 2, 1, "new")?;
         s.pick(k)?.op(OpCat, 2, 1, "new")?;
     }
@@ -397,14 +424,102 @@ fn expect_same_vault(
         .op(OpSwap, 2, 2, "#")?
         .op(OpCat, 2, 1, "r")?;
     s.data(&[OpEqual])?.op(OpCat, 2, 1, "r")?;
-    s.num(0)?
+    s.num(out)?
         .op(OpTxOutputSpk, 1, 1, "spk")?
         .op(OpEqualVerify, 2, 0, "")?;
-    s.num(0)?
-        .op(OpTxOutputAmount, 1, 1, "o")?
-        .num(0)?
-        .op(OpTxInputAmount, 1, 1, "i")?;
+    s.num(out)?.op(OpTxOutputAmount, 1, 1, "o")?.pick(min_amt)?;
     s.verify(OpGreaterThanOrEqual)?;
+    Ok(())
+}
+
+/// Output 0 must be this vault with STATE/CR/CP = the three named items, at least our KAS.
+fn expect_same_vault(
+    s: &mut S,
+    state: &str,
+    cr: &str,
+    cp: &str,
+    own_len: usize,
+) -> Result<(), ScriptBuilderError> {
+    s.num(0)?.op(OpTxInputAmount, 1, 1, "myamt")?;
+    expect_vault(s, 0, "units", state, cr, cp, "hk", "myamt", own_len)?;
+    s.drop_named("myamt")
+}
+
+/// Transfer (path 4): holder only, vault open. `keys` = new holder key, `r` = units moved.
+fn transfer(s: &mut S, own_len: usize) -> Result<(), ScriptBuilderError> {
+    s.pick("who")?.num(WHO_HOLDER)?.verify(OpNumEqual)?;
+    s.pick("staten")?.num(STATE_OPEN)?.verify(OpNumEqual)?;
+    s.pick("keys")?
+        .op(OpSize, 0, 1, "sz")?
+        .num(32)?
+        .op(OpEqualVerify, 2, 0, "")?;
+    s.drop_named("keys'")?;
+    s.pick("r")?.num(0)?.verify(OpGreaterThan)?;
+    s.pick("r")?.pick("units")?.verify(OpLessThanOrEqual)?;
+    // share = vault x moved / units
+    s.num(0)?.op(OpTxInputAmount, 1, 1, "amt")?;
+    s.pick("amt")?
+        .pick("r")?
+        .op(OpMul, 2, 1, "share")?
+        .pick("units")?
+        .op(OpDiv, 2, 1, "share")?;
+    s.num(STATE_OPEN)?;
+    s.name_top("zero");
+    expect_vault(s, 0, "r", "zero", "zero", "zero", "keys", "share", own_len)?;
+    // the rest stays with the old holder
+    s.pick("units")?.pick("r")?.op(OpSub, 2, 1, "left")?;
+    s.pick("left")?.num(0)?.op(OpGreaterThan, 2, 1, "has")?;
+    s.op(OpIf, 1, 0, "")?;
+    s.pick("amt")?.pick("share")?.op(OpSub, 2, 1, "rest")?;
+    expect_vault(s, 1, "left", "zero", "zero", "zero", "hk", "rest", own_len)?;
+    s.drop_named("rest")?;
+    s.b.add_op(OpEndIf)?;
+    // usage fee = FEE x min(10, ceil(moved / FEE_STEP_UNITS)) / 10
+    s.pick("r")?
+        .num(FEE_STEP_UNITS - 1)?
+        .op(OpAdd, 2, 1, "x")?
+        .num(FEE_STEP_UNITS)?
+        .op(OpDiv, 2, 1, "tenths")?;
+    s.num(10)?
+        .op(OpMin, 2, 1, "tenths")?
+        .pick("fee")?
+        .op(OpMul, 2, 1, "uf")?
+        .num(10)?
+        .op(OpDiv, 2, 1, "uf")?;
+    s.pick("uf")?.num(0)?.op(OpGreaterThan, 2, 1, "pay")?;
+    s.op(OpIf, 1, 0, "")?;
+    // fee box spk = 00 00 | aa 20 blake2b(0x20 miner_key BOX_BODY) 87: last input and last output
+    s.data(&[0x20])?.pick("mk")?.op(OpCat, 2, 1, "fb")?;
+    s.data(&crate::feebox::feebox_body())?
+        .op(OpCat, 2, 1, "fb")?
+        .op(OpBlake2b, 1, 1, "fb")?;
+    s.data(&[0x00, 0x00, OpBlake2b, 0x20])?
+        .op(OpSwap, 2, 2, "#")?
+        .op(OpCat, 2, 1, "fb")?;
+    s.data(&[OpEqual])?.op(OpCat, 2, 1, "fb")?;
+    s.op(OpTxOutputCount, 0, 1, "n")?
+        .num(1)?
+        .op(OpSub, 2, 1, "lo")?
+        .op(OpTxOutputSpk, 1, 1, "x")?;
+    s.pick("fb")?.op(OpEqualVerify, 2, 0, "")?;
+    s.op(OpTxInputCount, 0, 1, "n")?
+        .num(1)?
+        .op(OpSub, 2, 1, "li")?
+        .op(OpTxInputSpk, 1, 1, "x")?;
+    s.pick("fb")?.op(OpEqualVerify, 2, 0, "")?;
+    s.op(OpTxOutputCount, 0, 1, "n")?
+        .num(1)?
+        .op(OpSub, 2, 1, "lo")?
+        .op(OpTxOutputAmount, 1, 1, "ba")?;
+    s.op(OpTxInputCount, 0, 1, "n")?
+        .num(1)?
+        .op(OpSub, 2, 1, "li")?
+        .op(OpTxInputAmount, 1, 1, "bb")?;
+    s.op(OpSub, 2, 1, "gain")?
+        .pick("uf")?
+        .verify(OpGreaterThanOrEqual)?;
+    s.drop_named("fb")?;
+    s.b.add_op(OpEndIf)?;
     Ok(())
 }
 
@@ -420,8 +535,8 @@ fn body(own_len: usize) -> Result<Vec<u8>, ScriptBuilderError> {
         }
     }
     for n in [
-        "m", "keys", "r", "asig", "who", "path", "value", "ends", "opened", "state", "cr", "cp",
-        "hk", "mk", "ch",
+        "m", "keys", "r", "asig", "who", "path", "units", "kwh", "ends", "opened", "state", "cr",
+        "cp", "fee", "hk", "mk", "ch",
     ] {
         s.st.push(n.into());
     }
@@ -429,12 +544,14 @@ fn body(own_len: usize) -> Result<Vec<u8>, ScriptBuilderError> {
         .num(0)?
         .verify(OpNumEqual)?;
     for (raw, n) in [
-        ("value", "value"),
+        ("units", "units"),
+        ("kwh", "kwh"),
         ("ends", "endsn"),
         ("opened", "openedn"),
         ("state", "staten"),
         ("cr", "crn"),
         ("cp", "cpn"),
+        ("fee", "fee"),
     ] {
         s.pick(raw)?.op(OpBin2Num, 1, 1, "v")?;
         if raw == n {
@@ -455,6 +572,17 @@ fn body(own_len: usize) -> Result<Vec<u8>, ScriptBuilderError> {
     s.pick("mk")?;
     s.b.add_op(OpEndIf)?;
     s.op(OpCheckSig, 2, 1, "ok")?.op(OpVerify, 1, 0, "")?;
+
+    // Transfer is its own branch; everything else prices with the committee.
+    s.pick("path")?
+        .num(PATH_TRANSFER)?
+        .op(OpNumEqual, 2, 1, "tr")?;
+    s.op(OpIf, 1, 0, "")?;
+    let before_transfer = s.st.clone();
+    transfer(&mut s, own_len)?;
+    finish(&mut s)?;
+    s.b.add_op(OpElse)?;
+    s.st = before_transfer;
 
     // Which round the reports are for, and the timing rules, per path.
     // settle: R = ENDS, CLTV(ENDS). close: open, OPENED <= r < ENDS, CLTV(r). challenge: closing,
@@ -554,6 +682,7 @@ fn body(own_len: usize) -> Result<Vec<u8>, ScriptBuilderError> {
     finish(&mut s)?;
     s.b.add_op(OpEndIf)?;
     s.b.add_op(OpEndIf)?;
+    s.b.add_op(OpEndIf)?; // transfer / priced paths
     Ok(s.b.drain())
 }
 
@@ -571,12 +700,14 @@ fn finish(s: &mut S) -> Result<(), ScriptBuilderError> {
 pub fn p2p_redeem(v: &P2pVault) -> Vec<u8> {
     let mut h = vec![];
     for x in [
-        v.value_micro_usd,
+        v.units,
+        v.kwh_micro_usd,
         v.ends_at,
         v.opened_at,
         v.state,
         v.close_round,
         v.close_price,
+        v.fee_per_transfer,
     ] {
         h.push(0x08);
         h.extend(x.to_le_bytes());
@@ -663,4 +794,35 @@ pub fn settle_pushes(
     who: i64,
 ) -> Vec<u8> {
     spend_pushes(reports, keys, 0, actor_sig, who, PATH_SETTLE)
+}
+
+/// Pushes for a transfer of `units` to `new_holder`, signed by the current holder.
+pub fn transfer_pushes(new_holder: &[u8; 32], units: i64, holder_sig: &[u8]) -> Vec<u8> {
+    let mut b = ScriptBuilder::new();
+    for _ in 0..COMMITTEE {
+        b.add_data(&[]).unwrap();
+        b.add_i64(0).unwrap();
+        b.add_i64(0).unwrap();
+    }
+    b.add_i64(0).unwrap();
+    b.add_data(new_holder).unwrap();
+    b.add_i64(units).unwrap();
+    b.add_data(holder_sig).unwrap();
+    b.add_i64(WHO_HOLDER).unwrap();
+    b.add_i64(PATH_TRANSFER).unwrap();
+    b.drain()
+}
+
+impl P2pVault {
+    /// The vault after moving `units` to `holder` (the new holder's part).
+    pub fn part(&self, units: i64, holder: [u8; 32]) -> Self {
+        P2pVault {
+            units,
+            holder_key: holder,
+            state: STATE_OPEN,
+            close_round: 0,
+            close_price: 0,
+            ..self.clone()
+        }
+    }
 }

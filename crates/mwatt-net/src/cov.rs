@@ -1716,12 +1716,14 @@ mod lifecycle_tests {
         );
         let committee: Vec<[u8; 32]> = (0..64).map(|i| xonly(&key(100 + i as u8))).collect();
         let vault = P2pVault {
-            value_micro_usd: 4_500_000,
+            units: 100_000,
+            kwh_micro_usd: 45_000,
             ends_at: 900_000,
             opened_at: 36_000,
             state: STATE_OPEN,
             close_round: 0,
             close_price: 0,
+            fee_per_transfer: 5_500_000,
             holder_key: xonly(&user),
             miner_key: xonly(&miner),
             committee_hash: committee_hash(&committee),

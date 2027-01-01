@@ -400,8 +400,12 @@ Built: **peer-to-peer mint** (`mwatt-net::cov::build_p2p_mint`, lifecycle test):
 (user signs), the miner's offer (miner signs through its miner path) and the node fee box (deposit)
 in one transaction at the agreed price; outputs the P2P vault (owed + half again + the miner's 92%
 of the term fee), the offer's continuation, change and the fee box plus the nodes' 8%. Without the
-miner's signature the offer can't be used. Note: the P2P vault pays one holder key, so M-watt made
-this way isn't transferable yet (joining it to the token covenant is future work).
+miner's signature the offer can't be used. Transfers: the P2P vault itself is the M-watt position (path 4). The holder moves any number of
+units to a new key: output 0 is a vault for the new holder with those units and their pro-rata
+KAS, output 1 the rest for the old holder; the usage fee (fixed at mint in sompi, one tenth per
+100 M-watt moved, all of it from 1,000 M-watt) goes into the miner's fee box (last input and last
+output). The vault header now carries units, the kWh price and the fee instead of a dollar value.
+The trading pool still works only with the older token vault.
 
 Build list: (1) peer-to-peer mint flow (miner co-signs through the offer's miner path; bot and
 CLI), (2) stake registry, (3) settlement from 48-of-64 node signatures with the trimmed mean,
