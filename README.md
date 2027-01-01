@@ -110,3 +110,19 @@ output weighs about 4 billion mass (the limit per transaction is 100,000). So ev
 UTXO carries 2 KAS of dust (`mint::TOKEN_DUST`), refunded when it is spent or burned, and the pool
 refuses to let its own M-watt UTXO's dust shrink. `mwatt-net` pays fees from the computed mass
 (1 sompi per gram + 10%) and refuses any transaction over the limit before sending it.
+
+
+## Peer-to-peer flow on Testnet-10 (no shared price UTXO)
+
+```
+mwatt-net committee-keygen                 # 64 testnet node keys; you act as the whole committee
+mwatt-net nodebox-create                   # once, if not done yet
+mwatt-net feebox-create                    # once, if not done yet (usage fees collect here)
+mwatt-net offer-create default 300         # your backing on offer
+mwatt-net p2p-mint 20 0.045 0.025 --term 10 --miner-price 0.0251
+mwatt-net p2p-show
+mwatt-net p2p-send <kaspatest:address> 5   # optional: send 5 M-watt; usage fee to your fee box
+mwatt-net p2p-close 0.008                  # optional: KAS crashed -> start an early close
+mwatt-net p2p-challenge 0.025              # optional: a newer round above 110% cancels it
+mwatt-net p2p-settle 0.025                 # after the term: 48 nodes sign, paid at the median
+```

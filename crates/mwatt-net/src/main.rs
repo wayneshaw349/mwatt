@@ -11,6 +11,15 @@
 //!   mwatt-net balance                   your UTXOs and total
 //!   mwatt-net send <address> <kas>      send testnet KAS (signed here, submitted to your node)
 //!   mwatt-net budgets                   compute budgets this tool declares per covenant input
+//!   mwatt-net committee-keygen          make 64 testnet node keys (you act as the whole committee)
+//!   mwatt-net p2p-mint <mwatt> <kwh> <kas_usd> [--miner-price <kas_usd>]
+//!                                       peer-to-peer mint: you propose the price, the miner bot signs if within 1%
+//!   mwatt-net p2p-show                  the peer-to-peer vault this folder holds
+//!   mwatt-net p2p-send <address> <mwatt> send M-watt from it; usage fee to your fee box
+//!   mwatt-net p2p-settle <kas_usd>      after the term: 48 committee nodes sign, pay out at the median
+//!   mwatt-net p2p-close <kas_usd>       start an early close (the median must show backing <= 110%)
+//!   mwatt-net p2p-challenge <kas_usd>   cancel a started close with a newer round above 110%
+//!   mwatt-net p2p-finalize              after the 10-minute window: pay out at the close price
 //!   mwatt-net oracles-keygen            make 5 testnet oracle keys (you act as all five)
 //!   mwatt-net beacon-create <kas_usd>   put the price beacon on chain
 //!   mwatt-net beacon-update <kas_usd>   post a newer price (3 of 5 oracles sign)
@@ -53,6 +62,9 @@ use secp256k1::{Keypair, Message, Secp256k1, SecretKey};
 
 const KEY_FILE: &str = "mwatt-testnet.key";
 const ORACLE_FILE: &str = "mwatt-testnet-oracles.key";
+const COMMITTEE_FILE: &str = "mwatt-testnet-committee.key";
+/// Testnet round length: one minute of DAA score.
+const ROUND_DAA: i64 = 600;
 const BEACON_FILE: &str = "mwatt-testnet-beacon.txt";
 const STATE_FILE: &str = "mwatt-testnet-state.txt";
 const NODE_FILE: &str = "mwatt-testnet-node.txt";
@@ -273,6 +285,101 @@ fn f64_arg(o: &Opts, i: usize, what: &str) -> f64 {
         .get(i)
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(|| die(what))
+}
+
+fn load_committee() -> Vec<Keypair> {
+    let t = fs::read_to_string(COMMITTEE_FILE)
+        .unwrap_or_else(|_| die("no committee file - run `mwatt-net committee-keygen` first"));
+    let v: Vec<Keypair> = t
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let sk = SecretKey::from_slice(
+                &hex::decode(l.trim()).unwrap_or_else(|_| die("committee file is damaged")),
+            )
+            .unwrap_or_else(|_| die("committee file is damaged"));
+            Keypair::from_secret_key(&Secp256k1::new(), &sk)
+        })
+        .collect();
+    if v.len() != mwatt_covenant::p2p::COMMITTEE {
+        die("committee file must hold 64 keys");
+    }
+    v
+}
+
+fn kas_price(o: &Opts, i: usize, usage: &str) -> i64 {
+    let usd = f64_arg(o, i, usage);
+    if usd <= 0.0 {
+        die(usage);
+    }
+    (1e8 / usd).round() as i64 // sompi per USD
+}
+
+fn save_p2p(v: &mwatt_covenant::p2p::P2pVault, tx: kaspa_hashes::Hash, index: u32, kas: u64) {
+    state_set(&[
+        ("p2p_tx", hex::encode(tx.as_bytes())),
+        ("p2p_index", index.to_string()),
+        ("p2p_kas", kas.to_string()),
+        ("p2p_units", v.units.to_string()),
+        ("p2p_kwh", v.kwh_micro_usd.to_string()),
+        ("p2p_ends", v.ends_at.to_string()),
+        ("p2p_opened", v.opened_at.to_string()),
+        ("p2p_state", v.state.to_string()),
+        ("p2p_cr", v.close_round.to_string()),
+        ("p2p_cp", v.close_price.to_string()),
+        ("p2p_fee", v.fee_per_transfer.to_string()),
+        ("p2p_holder", hex::encode(v.holder_key)),
+        ("p2p_miner", hex::encode(v.miner_key)),
+        ("p2p_committee", hex::encode(v.committee_hash)),
+    ]);
+}
+
+fn load_p2p() -> (mwatt_covenant::p2p::P2pVault, cov::Utxo) {
+    let k32 = |n: &str| -> [u8; 32] {
+        hex::decode(need(n))
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .unwrap_or_else(|| die("state file is damaged"))
+    };
+    let num = |n: &str| -> i64 {
+        need(n)
+            .parse()
+            .unwrap_or_else(|_| die("state file is damaged"))
+    };
+    if state_get("p2p_tx").is_none_or(|t| t.is_empty()) {
+        die("no peer-to-peer vault here - run `mwatt-net p2p-mint` first");
+    }
+    let v = mwatt_covenant::p2p::P2pVault {
+        units: num("p2p_units"),
+        kwh_micro_usd: num("p2p_kwh"),
+        ends_at: num("p2p_ends"),
+        opened_at: num("p2p_opened"),
+        state: num("p2p_state"),
+        close_round: num("p2p_cr"),
+        close_price: num("p2p_cp"),
+        fee_per_transfer: num("p2p_fee"),
+        holder_key: k32("p2p_holder"),
+        miner_key: k32("p2p_miner"),
+        committee_hash: k32("p2p_committee"),
+    };
+    let u = (
+        TransactionOutpoint::new(hash_of(&need("p2p_tx")), num("p2p_index") as u32),
+        UtxoEntry::new(
+            num("p2p_kas") as u64,
+            mwatt_covenant::p2p::p2p_spk(&v),
+            0,
+            false,
+            None,
+        ),
+    );
+    (v, u)
+}
+
+async fn daa_now(c: &KaspaRpcClient) -> i64 {
+    c.get_server_info()
+        .await
+        .unwrap_or_else(|e| die(&format!("{e}")))
+        .virtual_daa_score as i64
 }
 
 fn my_token_terms(k: &Keypair) -> mwatt_covenant::token::TokenTerms {
@@ -1465,6 +1572,233 @@ async fn main() {
                 pl2.y as f64 / 1000.0,
                 pl2.x as f64 / 1e8
             );
+        }
+        Some("committee-keygen") => {
+            if fs::metadata(COMMITTEE_FILE).is_ok() {
+                die("committee file already exists - refusing to overwrite it");
+            }
+            let lines: Vec<String> = (0..mwatt_covenant::p2p::COMMITTEE)
+                .map(|_| {
+                    hex::encode(SecretKey::new(&mut secp256k1::rand::thread_rng()).secret_bytes())
+                })
+                .collect();
+            fs::write(COMMITTEE_FILE, lines.join("\n") + "\n")
+                .unwrap_or_else(|e| die(&format!("{e}")));
+            println!("made 64 testnet committee node keys in {COMMITTEE_FILE} (testnet only; never share the file)");
+        }
+        Some("p2p-mint") => {
+            let usage = "p2p-mint <mwatt> <kwh_usd> <kas_usd> [--miner-price <kas_usd>]";
+            let mwatt = f64_arg(&o, 1, usage);
+            let kwh = f64_arg(&o, 2, usage);
+            let price = kas_price(&o, 3, usage);
+            let miner_price = match o.args.iter().position(|a| a == "--miner-price") {
+                Some(i) => kas_price(&o, i + 1, usage),
+                None => price,
+            };
+            if !cov::miner_accepts(price, miner_price, 10_000) {
+                die("the miner bot refuses: your price is more than 1% from its own - nothing minted");
+            }
+            let k = load_key();
+            let keys: Vec<[u8; 32]> = load_oracles().iter().map(cov::xonly).collect();
+            let committee: Vec<[u8; 32]> = load_committee().iter().map(cov::xonly).collect();
+            let t = cov::offer_template(&k, &keys, [0u8; 32]);
+            let c = connect(&o).await;
+            let now = daa_now(&c).await;
+            let opened = now / ROUND_DAA * ROUND_DAA;
+            let ends = opened + (o.term_minutes * 600).max(ROUND_DAA) / ROUND_DAA * ROUND_DAA;
+            let quote: i64 = need("offer_quote").parse().unwrap();
+            let offer = (
+                TransactionOutpoint::new(
+                    hash_of(&need("offer_tx")),
+                    need("offer_index").parse().unwrap(),
+                ),
+                UtxoEntry::new(
+                    need("offer_kas").parse().unwrap(),
+                    cov::offer_spk_of(&k, quote, &t),
+                    0,
+                    false,
+                    None,
+                ),
+            );
+            let node_box = (
+                TransactionOutpoint::new(
+                    hash_of(&need("nodebox_tx")),
+                    need("nodebox_index").parse().unwrap(),
+                ),
+                UtxoEntry::new(
+                    need("nodebox_kas").parse().unwrap(),
+                    mwatt_covenant::nodebox::nodebox_spk(&keys, cov::ORACLE_THRESHOLD),
+                    0,
+                    false,
+                    None,
+                ),
+            );
+            let full_kwh = mwatt_core::fee::transfer_fee_kwh(224e15, 110.0, 20_000.0);
+            let fee_sompi = mwatt_core::fee::transfer_fee_sompi(full_kwh, kwh, 1e8 / price as f64);
+            let v = mwatt_covenant::p2p::P2pVault {
+                units: (mwatt * 1000.0).round() as i64,
+                kwh_micro_usd: (kwh * 1e6).round() as i64,
+                ends_at: ends,
+                opened_at: opened,
+                state: mwatt_covenant::p2p::STATE_OPEN,
+                close_round: 0,
+                close_price: 0,
+                fee_per_transfer: fee_sompi,
+                holder_key: cov::xonly(&k),
+                miner_key: cov::xonly(&k),
+                committee_hash: mwatt_covenant::p2p::committee_hash(&committee),
+            };
+            let owed = mwatt_covenant::p2p::owed_at(&v, price);
+            let term_fee = owed / 1000 * quote / 1000;
+            let u = utxos_of(&c, &address_of(&k)).await;
+            let (tx, _, plan) = cov::build_p2p_mint(
+                &k, &u, &k, &offer, &t, quote, &v, price, term_fee, &node_box,
+            )
+            .unwrap_or_else(|e| die(&e));
+            let id = c
+                .submit_transaction(RpcTransaction::from(&tx), false)
+                .await
+                .unwrap_or_else(|e| die(&format!("node refused: {e}")));
+            let nb = tx.outputs.len() - 1;
+            save_p2p(&v, id, 0, plan.vault_kas as u64);
+            state_set(&[
+                ("offer_tx", hex::encode(id.as_bytes())),
+                ("offer_index", "1".into()),
+                ("offer_kas", tx.outputs[1].value.to_string()),
+                ("nodebox_tx", hex::encode(id.as_bytes())),
+                ("nodebox_index", nb.to_string()),
+                ("nodebox_kas", tx.outputs[nb].value.to_string()),
+            ]);
+            println!(
+                "minted {mwatt} M-watt peer to peer at KAS ${:.5} (miner bot agreed): owed {:.4} KAS, miner locked {:.4}, vault {:.4} KAS, term ends at DAA {ends} - tx {id}",
+                1e8 / price as f64,
+                plan.owed as f64 / 1e8,
+                plan.miner_lock as f64 / 1e8,
+                plan.vault_kas as f64 / 1e8
+            );
+        }
+        Some("p2p-show") => {
+            let (v, u) = load_p2p();
+            println!(
+                "vault {}:{}  {:.3} M-watt  {:.4} KAS  kWh ${:.4}  ends DAA {}  state {}{}",
+                u.0.transaction_id,
+                u.0.index,
+                v.units as f64 / 1000.0,
+                u.1.amount as f64 / 1e8,
+                v.kwh_micro_usd as f64 / 1e6,
+                v.ends_at,
+                if v.state == 0 { "open" } else { "closing" },
+                if v.state == 1 {
+                    format!(
+                        " (round {}, KAS ${:.5})",
+                        v.close_round,
+                        1e8 / v.close_price as f64
+                    )
+                } else {
+                    String::new()
+                }
+            );
+        }
+        Some("p2p-send") => {
+            let usage = "p2p-send <kaspatest:address> <mwatt>";
+            let to = Address::try_from(
+                o.args
+                    .get(1)
+                    .map(String::as_str)
+                    .unwrap_or_else(|| die(usage)),
+            )
+            .unwrap_or_else(|_| die("not a Kaspa address"));
+            let to_key: [u8; 32] = to
+                .payload
+                .as_slice()
+                .try_into()
+                .unwrap_or_else(|_| die("send to a normal (Schnorr) address"));
+            let units = (f64_arg(&o, 2, usage) * 1000.0).round() as i64;
+            let k = load_key();
+            let (v, u) = load_p2p();
+            let c = connect(&o).await;
+            let coins = utxos_of(&c, &address_of(&k)).await;
+            let fb = my_feebox(&k);
+            let (tx, _, _theirs, mine) =
+                cov::build_p2p_transfer(&k, &v, &u, to_key, units, &coins, &fb)
+                    .unwrap_or_else(|e| die(&e));
+            let id = c
+                .submit_transaction(RpcTransaction::from(&tx), false)
+                .await
+                .unwrap_or_else(|e| die(&format!("node refused: {e}")));
+            let last = tx.outputs.len() - 1;
+            state_set(&[
+                ("feebox_tx", hex::encode(id.as_bytes())),
+                ("feebox_index", last.to_string()),
+                ("feebox_kas", tx.outputs[last].value.to_string()),
+            ]);
+            match mine {
+                Some(m) => save_p2p(&m, id, 1, tx.outputs[1].value),
+                None => state_set(&[("p2p_tx", String::new())]),
+            }
+            println!(
+                "sent {:.3} M-watt; usage fee {:.6} KAS to your fee box - tx {id}",
+                units as f64 / 1000.0,
+                mwatt_covenant::p2p::usage_fee(&v, units) as f64 / 1e8
+            );
+        }
+        Some("p2p-settle") | Some("p2p-close") | Some("p2p-challenge") | Some("p2p-finalize") => {
+            let cmd = o.args[0].clone();
+            let usage =
+                "p2p-settle|p2p-close|p2p-challenge <kas_usd>   (p2p-finalize takes nothing)";
+            let k = load_key();
+            let (v, u) = load_p2p();
+            let committee = load_committee();
+            let keys: Vec<[u8; 32]> = committee.iter().map(cov::xonly).collect();
+            let c = connect(&o).await;
+            let now = daa_now(&c).await;
+            let round = now / ROUND_DAA * ROUND_DAA;
+            let coins = utxos_of(&c, &address_of(&k)).await;
+            let (tx, next, what) = match cmd.as_str() {
+                "p2p-settle" => {
+                    if now < v.ends_at {
+                        die(&format!("the term ends at DAA {}; now {now}", v.ends_at));
+                    }
+                    let r =
+                        cov::committee_reports(&committee, v.ends_at, kas_price(&o, 1, usage), 48);
+                    let (tx, _) = cov::build_p2p_payout(&k, &v, &u, &r, &keys, false)
+                        .unwrap_or_else(|e| die(&e));
+                    (tx, None, "settled at the committee median")
+                }
+                "p2p-close" => {
+                    let r = cov::committee_reports(&committee, round, kas_price(&o, 1, usage), 48);
+                    let (tx, _, n) = cov::build_p2p_close(&k, &v, &u, &r, &keys, round, &coins)
+                        .unwrap_or_else(|e| die(&e));
+                    (
+                        tx,
+                        Some(n),
+                        "early close started (10-minute challenge window)",
+                    )
+                }
+                "p2p-challenge" => {
+                    let r = cov::committee_reports(&committee, round, kas_price(&o, 1, usage), 48);
+                    let (tx, _, n) = cov::build_p2p_challenge(&k, &v, &u, &r, &keys, round, &coins)
+                        .unwrap_or_else(|e| die(&e));
+                    (tx, Some(n), "close cancelled with a newer round")
+                }
+                _ => {
+                    if now < v.close_round + mwatt_covenant::p2p::CHALLENGE_WINDOW {
+                        die("the challenge window is still open");
+                    }
+                    let (tx, _) = cov::build_p2p_payout(&k, &v, &u, &[], &keys, true)
+                        .unwrap_or_else(|e| die(&e));
+                    (tx, None, "paid out at the close price")
+                }
+            };
+            let id = c
+                .submit_transaction(RpcTransaction::from(&tx), false)
+                .await
+                .unwrap_or_else(|e| die(&format!("node refused: {e}")));
+            match next {
+                Some(n) => save_p2p(&n, id, 0, tx.outputs[0].value),
+                None => state_set(&[("p2p_tx", String::new())]),
+            }
+            println!("{what} - tx {id}");
         }
         Some("budgets") => {
             println!("Compute budget declared per covenant input = 2 + 10 x signatures checked");

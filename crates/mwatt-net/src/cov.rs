@@ -2145,3 +2145,540 @@ mod lifecycle_tests {
         assert!(pl3.x > pl.x);
     }
 }
+
+// ======================= peer-to-peer vault: spend builders =======================
+
+use mwatt_covenant::p2p::{self as p2pv, P2pVault};
+
+/// One node's signed price: (committee slot, price in sompi per USD, signature).
+pub type Report = (usize, i64, [u8; 64]);
+
+/// Each committee node signs its own price for `round`. On testnet every node is yours, so the
+/// prices are `base` with a small spread (+-0.2%) the way independent exchanges would differ.
+/// Sorted low to high, as the covenant wants them.
+pub fn committee_reports(
+    committee: &[Keypair],
+    round: i64,
+    base: i64,
+    count: usize,
+) -> Vec<Report> {
+    let secp = Secp256k1::new();
+    let mut r: Vec<(usize, i64)> = (0..count.min(committee.len()))
+        .map(|i| {
+            let wiggle = ((i as i64 * 37) % 9) - 4; // -4..4 -> up to +-0.2%
+            (i, base + base / 2_000 * wiggle)
+        })
+        .collect();
+    r.sort_by_key(|&(_, p)| p);
+    r.into_iter()
+        .map(|(i, p)| {
+            let m = Message::from_digest(p2pv::node_message(round, p));
+            (
+                i,
+                p,
+                secp.sign_schnorr_no_aux_rand(&m, &committee[i]).serialize(),
+            )
+        })
+        .collect()
+}
+
+/// The miner bot's rule: accept a user's proposed price only within `tol_ppm` of its own.
+pub fn miner_accepts(user_price: i64, miner_price: i64, tol_ppm: i64) -> bool {
+    (user_price - miner_price).abs() * 1_000_000 <= miner_price * tol_ppm
+}
+
+/// Spend the P2P vault (input 0) on `path`, signed by `actor` (holder or miner), with `extra`
+/// coins of the actor's paying the network fee when the vault can't (close, challenge, transfer).
+/// `make_outputs(fee)` returns the outputs; `feebox` (transfer only) is appended as the last input.
+#[allow(clippy::too_many_arguments)]
+fn build_p2p_spend(
+    actor: &Keypair,
+    vault: &P2pVault,
+    vault_utxo: &Utxo,
+    pushes: impl Fn(&[u8]) -> Vec<u8>,
+    extra: &[Utxo],
+    feebox: Option<&Utxo>,
+    lock_time: u64,
+    make_outputs: impl Fn(u64, u64) -> Vec<TransactionOutput>,
+) -> Result<(Transaction, Vec<UtxoEntry>), String> {
+    let redeem = p2pv::p2p_redeem(vault);
+    let placeholder =
+        pay_to_script_hash_signature_script(redeem.clone(), pushes(&[0u8; 65])).unwrap();
+    let budget = p2pv::settle_budget(&placeholder);
+    let fb_sig = feebox.map(|_| {
+        pay_to_script_hash_signature_script(
+            feebox::feebox_redeem(&vault.miner_key),
+            feebox::deposit_pushes(),
+        )
+        .unwrap()
+    });
+    with_fee(|fee| {
+        let extra_total: u64 = extra.iter().map(|u| u.1.amount).sum();
+        let mut inputs = vec![TransactionInput::new_with_compute_budget(
+            vault_utxo.0,
+            vec![],
+            u64::MAX - 1,
+            budget,
+        )];
+        let mut entries = vec![vault_utxo.1.clone()];
+        for u in extra {
+            inputs.push(TransactionInput::new_with_compute_budget(
+                u.0,
+                vec![],
+                u64::MAX - 1,
+                exec::budget(&p2pk_placeholder()),
+            ));
+            entries.push(u.1.clone());
+        }
+        if let (Some(fb), Some(sig)) = (feebox, fb_sig.as_ref()) {
+            inputs.push(TransactionInput::new_with_compute_budget(
+                fb.0,
+                sig.clone(),
+                u64::MAX - 1,
+                exec::budget(sig),
+            ));
+            entries.push(fb.1.clone());
+        }
+        let outputs = make_outputs(fee, extra_total);
+        let tx = Transaction::new(
+            TX_VERSION_TOCCATA,
+            inputs,
+            outputs,
+            lock_time,
+            SUBNETWORK_ID_NATIVE,
+            0,
+            vec![],
+        );
+        let mut mtx = MutableTransaction::with_entries(tx, entries.clone());
+        let extra_idx: Vec<usize> = (1..=extra.len()).collect();
+        sign_p2pk(&mut mtx, actor, &extra_idx);
+        let sig = sign_input(&mtx, 0, actor);
+        mtx.tx.inputs[0].signature_script =
+            pay_to_script_hash_signature_script(redeem.clone(), pushes(&sig)).unwrap();
+        mtx.tx.finalize();
+        Ok((mtx.tx, entries))
+    })
+}
+
+fn who_of(actor: &Keypair, v: &P2pVault) -> Result<i64, String> {
+    if xonly(actor) == v.holder_key {
+        Ok(p2pv::WHO_HOLDER)
+    } else if xonly(actor) == v.miner_key {
+        Ok(p2pv::WHO_MINER)
+    } else {
+        Err("only the vault's holder or miner can do this".into())
+    }
+}
+
+fn p2pk_out(key: &[u8; 32], v: u64) -> TransactionOutput {
+    TransactionOutput::new(v, p2pv::p2pk_spk(key))
+}
+
+fn change_out(actor: &Keypair, total: u64, spent: u64) -> Option<TransactionOutput> {
+    (total > spent)
+        .then(|| TransactionOutput::new(total - spent, pay_to_address_script(&address_of(actor))))
+}
+
+/// Settle (term over) or finalize (closing, window over): the holder gets `min(owed, vault)`, the
+/// miner the rest minus the network fee.
+pub fn build_p2p_payout(
+    actor: &Keypair,
+    vault: &P2pVault,
+    vault_utxo: &Utxo,
+    reports: &[Report],
+    keys: &[[u8; 32]],
+    finalize: bool,
+) -> Result<(Transaction, Vec<UtxoEntry>), String> {
+    let who = who_of(actor, vault)?;
+    let (price, path, lock) = if finalize {
+        (
+            vault.close_price,
+            p2pv::PATH_FINALIZE,
+            (vault.close_round + p2pv::CHALLENGE_WINDOW) as u64,
+        )
+    } else {
+        let p: Vec<i64> = reports.iter().map(|r| r.1).collect();
+        (
+            p2pv::settle_price(&p),
+            p2pv::PATH_SETTLE,
+            vault.ends_at as u64,
+        )
+    };
+    let amt = vault_utxo.1.amount;
+    let owed = (p2pv::owed_at(vault, price).max(0) as u64).min(amt);
+    let reports = if finalize { vec![] } else { reports.to_vec() };
+    build_p2p_spend(
+        actor,
+        vault,
+        vault_utxo,
+        |sig| p2pv::spend_pushes(&reports, keys, 0, sig, who, path),
+        &[],
+        None,
+        lock,
+        |fee, _| {
+            let mut o = vec![p2pk_out(&vault.holder_key, owed)];
+            let rest = amt.saturating_sub(owed).saturating_sub(fee);
+            if rest > 0 {
+                o.push(p2pk_out(&vault.miner_key, rest));
+            }
+            o
+        },
+    )
+}
+
+/// Start an early close at round `round` (the committee median shows backing at or below 110%).
+pub fn build_p2p_close(
+    actor: &Keypair,
+    vault: &P2pVault,
+    vault_utxo: &Utxo,
+    reports: &[Report],
+    keys: &[[u8; 32]],
+    round: i64,
+    coins: &[Utxo],
+) -> Result<(Transaction, Vec<UtxoEntry>, P2pVault), String> {
+    let who = who_of(actor, vault)?;
+    let med = p2pv::settle_price(&reports.iter().map(|r| r.1).collect::<Vec<_>>());
+    let next = vault.closing(round, med);
+    let (pay, _) = pick(coins, 200_000_000)?;
+    let (tx, e) = build_p2p_spend(
+        actor,
+        vault,
+        vault_utxo,
+        |sig| p2pv::spend_pushes(reports, keys, round, sig, who, p2pv::PATH_CLOSE),
+        &pay,
+        None,
+        round as u64,
+        |fee, extra| {
+            let mut o = vec![TransactionOutput::new(
+                vault_utxo.1.amount,
+                p2pv::p2p_spk(&next),
+            )];
+            o.extend(change_out(actor, extra, fee));
+            o
+        },
+    )?;
+    Ok((tx, e, next))
+}
+
+/// Cancel a started close with a newer round that shows backing back above 110%.
+pub fn build_p2p_challenge(
+    actor: &Keypair,
+    vault: &P2pVault,
+    vault_utxo: &Utxo,
+    reports: &[Report],
+    keys: &[[u8; 32]],
+    round: i64,
+    coins: &[Utxo],
+) -> Result<(Transaction, Vec<UtxoEntry>, P2pVault), String> {
+    let who = who_of(actor, vault)?;
+    let next = vault.reopened();
+    let (pay, _) = pick(coins, 200_000_000)?;
+    let (tx, e) = build_p2p_spend(
+        actor,
+        vault,
+        vault_utxo,
+        |sig| p2pv::spend_pushes(reports, keys, round, sig, who, p2pv::PATH_CHALLENGE),
+        &pay,
+        None,
+        round as u64,
+        |fee, extra| {
+            let mut o = vec![TransactionOutput::new(
+                vault_utxo.1.amount,
+                p2pv::p2p_spk(&next),
+            )];
+            o.extend(change_out(actor, extra, fee));
+            o
+        },
+    )?;
+    Ok((tx, e, next))
+}
+
+/// Send `units` to `to` (holder only). Returns the new holder's vault and, if units remain, the
+/// sender's. The usage fee goes into the miner's fee box (`feebox`, spent and recreated).
+#[allow(clippy::type_complexity)]
+pub fn build_p2p_transfer(
+    holder: &Keypair,
+    vault: &P2pVault,
+    vault_utxo: &Utxo,
+    to: [u8; 32],
+    units: i64,
+    coins: &[Utxo],
+    feebox_utxo: &Utxo,
+) -> Result<(Transaction, Vec<UtxoEntry>, P2pVault, Option<P2pVault>), String> {
+    if xonly(holder) != vault.holder_key {
+        return Err("only the holder can send".into());
+    }
+    if units <= 0 || units > vault.units {
+        return Err("send between 0 and all of the vault's units".into());
+    }
+    let amt = vault_utxo.1.amount;
+    let share = amt * units as u64 / vault.units as u64;
+    let theirs = vault.part(units, to);
+    let mine = (units < vault.units).then(|| vault.part(vault.units - units, vault.holder_key));
+    let fee_u = p2pv::usage_fee(vault, units) as u64;
+    let (pay, _) = pick(coins, fee_u + 200_000_000)?;
+    let (tx, e) = build_p2p_spend(
+        holder,
+        vault,
+        vault_utxo,
+        |sig| p2pv::transfer_pushes(&to, units, sig),
+        &pay,
+        Some(feebox_utxo),
+        0,
+        |fee, extra| {
+            let mut o = vec![TransactionOutput::new(share, p2pv::p2p_spk(&theirs))];
+            if let Some(m) = &mine {
+                o.push(TransactionOutput::new(amt - share, p2pv::p2p_spk(m)));
+            }
+            o.extend(change_out(holder, extra, fee + fee_u));
+            o.push(TransactionOutput::new(
+                feebox_utxo.1.amount + fee_u,
+                feebox_utxo.1.script_public_key.clone(),
+            ));
+            o
+        },
+    )?;
+    Ok((tx, e, theirs, mine))
+}
+
+#[cfg(test)]
+mod p2p_flow_tests {
+    use super::*;
+    use kaspa_consensus_core::tx::TransactionOutpoint;
+    use kaspa_txscript::pay_to_address_script;
+    use mwatt_covenant::p2p::{committee_hash, STATE_OPEN};
+
+    fn key(b: u8) -> Keypair {
+        Keypair::from_secret_key(
+            &Secp256k1::new(),
+            &secp256k1::SecretKey::from_slice(&[b; 32]).unwrap(),
+        )
+    }
+    fn coin(k: &Keypair, n: u8, kas: u64) -> Utxo {
+        (
+            TransactionOutpoint::new(Hash::from_bytes([n; 32]), 0),
+            UtxoEntry::new(
+                kas * 100_000_000,
+                pay_to_address_script(&address_of(k)),
+                5,
+                false,
+                None,
+            ),
+        )
+    }
+    fn at(tx: &Transaction, i: u32, cov: Option<Hash>) -> Utxo {
+        (
+            TransactionOutpoint::new(tx.id(), i),
+            UtxoEntry::new(
+                tx.outputs[i as usize].value,
+                tx.outputs[i as usize].script_public_key.clone(),
+                6,
+                false,
+                cov,
+            ),
+        )
+    }
+    fn verify(tx: &Transaction, entries: &[UtxoEntry]) -> Result<(), String> {
+        use kaspa_consensus_core::hashing::sighash::SigHashReusedValuesUnsync;
+        use kaspa_consensus_core::tx::PopulatedTransaction;
+        use kaspa_txscript::{
+            caches::Cache, covenants::CovenantsContext, EngineCtx, TxScriptEngine,
+        };
+        let ptx = PopulatedTransaction::new(tx, entries.to_vec());
+        let cov = CovenantsContext::from_tx(&ptx).map_err(|e| e.to_string())?;
+        for (i, input) in tx.inputs.iter().enumerate() {
+            let cache = Cache::new(10);
+            let reused = SigHashReusedValuesUnsync::new();
+            let mut vm = TxScriptEngine::from_transaction_input_with_script_units_limit(
+                &ptx,
+                input,
+                i,
+                &entries[i],
+                EngineCtx::new(&cache)
+                    .with_reused(&reused)
+                    .with_covenants_ctx(&cov),
+                Default::default(),
+                input.compute_commit.allowed_script_units(),
+            );
+            vm.execute().map_err(|e| format!("input {i}: {e}"))?;
+        }
+        crate::required_fee(tx, entries)?;
+        Ok(())
+    }
+
+    struct World {
+        user: Keypair,
+        friend: Keypair,
+        miner: Keypair,
+        committee: Vec<Keypair>,
+        keys: Vec<[u8; 32]>,
+        vault: P2pVault,
+        vault_utxo: Utxo,
+        price: i64,
+    }
+
+    /// Mint peer to peer at an agreed price, the way the miner bot would accept it.
+    fn minted() -> World {
+        let (user, friend, miner) = (key(8), key(9), key(7));
+        let committee: Vec<Keypair> = (0..64).map(|i| key(100 + i as u8)).collect();
+        let keys: Vec<[u8; 32]> = committee.iter().map(xonly).collect();
+        let oracles: Vec<[u8; 32]> = (1..=5).map(|i| xonly(&key(40 + i))).collect();
+        let t = offer_template(&miner, &oracles, [9u8; 32]);
+        let offer = (
+            TransactionOutpoint::new(Hash::from_bytes([3; 32]), 0),
+            UtxoEntry::new(
+                500 * 100_000_000,
+                offer_spk_of(&miner, 2_133, &t),
+                5,
+                false,
+                None,
+            ),
+        );
+        let node_box = (
+            TransactionOutpoint::new(Hash::from_bytes([4; 32]), 0),
+            UtxoEntry::new(
+                2 * 100_000_000,
+                mwatt_covenant::nodebox::nodebox_spk(&oracles, 3),
+                5,
+                false,
+                None,
+            ),
+        );
+        let price = 4_385_964_912; // KAS $0.0228
+        assert!(
+            miner_accepts(price, price + price / 200, 10_000),
+            "within 1%: the bot signs"
+        );
+        assert!(
+            !miner_accepts(price, price + price / 50, 10_000),
+            "2% off: the bot refuses"
+        );
+        let vault = P2pVault {
+            units: 100_000,
+            kwh_micro_usd: 45_000,
+            ends_at: 900_000,
+            opened_at: 36_000,
+            state: STATE_OPEN,
+            close_round: 0,
+            close_price: 0,
+            fee_per_transfer: 5_500_000,
+            holder_key: xonly(&user),
+            miner_key: xonly(&miner),
+            committee_hash: committee_hash(&keys),
+        };
+        let owed = mwatt_covenant::p2p::owed_at(&vault, price);
+        let term_fee = owed / 1000 * 2_133 / 1000;
+        let (tx, entries, _) = build_p2p_mint(
+            &user,
+            &[coin(&user, 1, 1_000)],
+            &miner,
+            &offer,
+            &t,
+            2_133,
+            &vault,
+            price,
+            term_fee,
+            &node_box,
+        )
+        .unwrap();
+        assert_eq!(verify(&tx, &entries), Ok(()));
+        let vault_utxo = at(&tx, 0, None);
+        World {
+            user,
+            friend,
+            miner,
+            committee,
+            keys,
+            vault,
+            vault_utxo,
+            price,
+        }
+    }
+
+    #[test]
+    fn mint_send_half_then_both_holders_settle() {
+        let w = minted();
+        let fb = (
+            TransactionOutpoint::new(Hash::from_bytes([5; 32]), 0),
+            UtxoEntry::new(
+                100_000_000,
+                feebox::feebox_spk(&w.vault.miner_key),
+                5,
+                false,
+                None,
+            ),
+        );
+        let (tx, e, theirs, mine) = build_p2p_transfer(
+            &w.user,
+            &w.vault,
+            &w.vault_utxo,
+            xonly(&w.friend),
+            50_000,
+            &[coin(&w.user, 2, 10)],
+            &fb,
+        )
+        .unwrap();
+        assert_eq!(verify(&tx, &e), Ok(()));
+        let mine = mine.unwrap();
+        // term over: nodes sign the end round; each holder settles their own vault
+        let reports = committee_reports(&w.committee, w.vault.ends_at, w.price, 48);
+        for (v, utxo, who) in [
+            (theirs, at(&tx, 0, None), &w.friend),
+            (mine, at(&tx, 1, None), &w.user),
+        ] {
+            let (stx, se) = build_p2p_payout(who, &v, &utxo, &reports, &w.keys, false).unwrap();
+            assert_eq!(verify(&stx, &se), Ok(()));
+            assert_eq!(
+                stx.outputs[0].script_public_key,
+                mwatt_covenant::p2p::p2pk_spk(&xonly(who))
+            );
+        }
+    }
+
+    #[test]
+    fn crash_close_is_challenged_then_closed_for_real_and_paid() {
+        let w = minted();
+        let dip = w.price * 3; // KAS at a third
+        let r1 = 400_000;
+        let (tx, e, closing) = build_p2p_close(
+            &w.user,
+            &w.vault,
+            &w.vault_utxo,
+            &committee_reports(&w.committee, r1, dip, 48),
+            &w.keys,
+            r1,
+            &[coin(&w.user, 2, 10)],
+        )
+        .unwrap();
+        assert_eq!(verify(&tx, &e), Ok(()));
+        // KAS recovers: the miner's bot cancels with a newer round
+        let r2 = r1 + 600;
+        let (tx2, e2, open) = build_p2p_challenge(
+            &w.miner,
+            &closing,
+            &at(&tx, 0, None),
+            &committee_reports(&w.committee, r2, w.price, 48),
+            &w.keys,
+            r2,
+            &[coin(&w.miner, 3, 10)],
+        )
+        .unwrap();
+        assert_eq!(verify(&tx2, &e2), Ok(()));
+        // a second, real crash; nobody challenges; after the window it pays out
+        let r3 = r2 + 6_000;
+        let (tx3, e3, closing2) = build_p2p_close(
+            &w.user,
+            &open,
+            &at(&tx2, 0, None),
+            &committee_reports(&w.committee, r3, dip, 48),
+            &w.keys,
+            r3,
+            &[coin(&w.user, 4, 10)],
+        )
+        .unwrap();
+        assert_eq!(verify(&tx3, &e3), Ok(()));
+        let (tx4, e4) =
+            build_p2p_payout(&w.miner, &closing2, &at(&tx3, 0, None), &[], &w.keys, true).unwrap();
+        assert_eq!(verify(&tx4, &e4), Ok(()));
+    }
+}
