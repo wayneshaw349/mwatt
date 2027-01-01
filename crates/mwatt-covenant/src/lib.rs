@@ -37,6 +37,7 @@ pub mod nodebox;
 pub mod offer;
 pub mod p2p;
 pub mod pool;
+pub mod stake;
 pub mod token;
 
 use kaspa_consensus_core::tx::ScriptPublicKey;

@@ -379,6 +379,14 @@ the 100,000 limit. Cherry-picking: with quorum 48 the settler could pick the 48 
 64 honest prices and move the price about 0.07% (56: 0.04%, 64: 0); raising the quorum trades
 that for needing more nodes online.
 
+Built: **node stake** (`mwatt-covenant::stake`, tests/stake.rs, 8 tests). No shared registry UTXO:
+the registry is every UTXO with the stake code, one per node, holding at least 50,000 KAS. The
+node starts its own stake by sending to its stake address; nothing to twin. Exit: the node signs,
+the stake moves to an exiting state; withdraw only once that UTXO is 7 days old (CSV). Slash:
+anyone with two different prices the node signed for one round burns at least half the stake
+and may take the rest (the burn stops a node using it to skip its exit delay). Wallets and miner
+bots read the live stakes when they agree a vault's 64-node committee at mint.
+
 Build list: (1) peer-to-peer mint flow (miner co-signs through the offer's miner path; bot and
 CLI), (2) stake registry, (3) settlement from 48-of-64 node signatures with the trimmed mean,
 (4) challenge-window early close, with early close, challenge and settlement limited to the
