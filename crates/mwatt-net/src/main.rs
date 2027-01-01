@@ -1931,7 +1931,9 @@ async fn main() {
             let k = load_key();
             let keys: Vec<[u8; 32]> = load_oracles().iter().map(cov::xonly).collect();
             let committee: Vec<[u8; 32]> = load_committee().iter().map(cov::xonly).collect();
-            let t = cov::offer_template(&k, &keys, [0u8; 32]);
+            // the offer's template must match the one it was created with (it names the beacon)
+            let bid = load_beacon().0;
+            let t = cov::offer_template(&k, &keys, bid.as_bytes());
             let c = connect(&o).await;
             let now = daa_now(&c).await;
             let opened = now / ROUND_DAA * ROUND_DAA;
