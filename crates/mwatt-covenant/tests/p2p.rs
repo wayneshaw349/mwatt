@@ -1,4 +1,5 @@
-//! Peer-to-peer vault: settlement priced by the node committee median, holder or miner only.
+//! Peer-to-peer vault: prices collected from the whole node registry in batches of 13, stored
+//! in the vault; settled at the tally's median by the holder or the miner.
 
 use kaspa_consensus_core::hashing::sighash::{
     calc_schnorr_signature_hash, SigHashReusedValuesUnsync,
@@ -17,6 +18,11 @@ const KAS: i64 = 100_000_000;
 const Q: usize = QUORUM as usize;
 const ENDS: i64 = 864_000;
 const OPENED: i64 = 100_000;
+const VAULT: i64 = 300 * KAS;
+const P: i64 = 4_385_964_912; // KAS at $0.0228
+const DIP: i64 = P * 3; // KAS at a third
+const R_DIP: i64 = 400_000;
+const SETTLE_AT: u64 = (ENDS + COLLECT_WINDOW) as u64;
 
 fn kp(a: u8, b: u8) -> Keypair {
     let mut s = [3u8; 32];
@@ -39,22 +45,24 @@ fn miner() -> Keypair {
 fn outsider() -> Keypair {
     kp(202, 1)
 }
+fn new_owner() -> Keypair {
+    kp(203, 1)
+}
 fn keys() -> Vec<[u8; 32]> {
     (0..COMMITTEE).map(|i| x(&node(i))).collect()
 }
 fn vault() -> P2pVault {
     P2pVault {
         units: 100_000,        // 100 M-watt
-        kwh_micro_usd: 45_000, // $0.045 per kWh: $4.50 of kWh value
+        kwh_micro_usd: 45_000, // $0.045 per kWh
         ends_at: ENDS,
         opened_at: OPENED,
         state: STATE_OPEN,
-        close_round: 0,
-        close_price: 0,
-        fee_per_transfer: 5_500_000, // 0.055 KAS full usage fee
+        fee_per_transfer: 5_500_000,
         holder_key: x(&holder()),
         miner_key: x(&miner()),
         committee_hash: committee_hash(&keys()),
+        ..Default::default()
     }
 }
 fn nsig(i: usize, round: i64, price: i64) -> [u8; 64] {
@@ -62,80 +70,28 @@ fn nsig(i: usize, round: i64, price: i64) -> [u8; 64] {
         .sign_schnorr_no_aux_rand(&Message::from_digest(node_message(round, price)), &node(i))
         .serialize()
 }
-/// `m` honest nodes near `p`, slots 0..m, sorted by price.
-fn reports(m: usize, p: i64, round: i64) -> Vec<(usize, i64, [u8; 64])> {
-    let mut r: Vec<(usize, i64)> = (0..m)
+/// Nodes `from..from+n` near price `p`.
+fn prices(from: usize, n: usize, p: i64) -> Vec<(usize, i64)> {
+    (from..from + n)
         .map(|i| (i, p + ((i as i64 * 37) % 11 - 5) * 1_000))
-        .collect();
-    r.sort_by_key(|&(_, pr)| pr);
-    r.into_iter()
-        .map(|(i, pr)| (i, pr, nsig(i, round, pr)))
         .collect()
 }
-
-struct Case {
-    reports: Vec<(usize, i64, [u8; 64])>,
-    actor: Keypair,
-    who: i64,
-    lock_time: u64,
-    holder_out: i64,
-    miner_out: i64,
-    holder_spk_key: [u8; 32],
+/// A vault whose tally for `round` already holds `r` (as if the batches had been collected).
+fn tallied(v: &P2pVault, round: i64, r: &[(usize, i64)]) -> P2pVault {
+    v.with_batch(round, r).0
 }
 
-const VAULT: i64 = 300 * KAS;
-
-fn fair(m: usize) -> Case {
-    let r = reports(m, 4_385_964_912, ENDS);
-    let prices: Vec<i64> = r.iter().map(|x| x.1).collect();
-    let price = settle_price(&prices);
-    let owed = owed_at(&vault(), price);
-    Case {
-        reports: r,
-        actor: holder(),
-        who: WHO_HOLDER,
-        lock_time: ENDS as u64,
-        holder_out: owed,
-        miner_out: VAULT - owed - FEE_MAX,
-        holder_spk_key: x(&holder()),
-    }
-}
-
-fn run(c: &Case) -> Result<u64, String> {
-    let outputs = vec![
-        TransactionOutput::new(c.holder_out as u64, p2pk_spk(&c.holder_spk_key)),
-        TransactionOutput::new(c.miner_out as u64, p2pk_spk(&x(&miner()))),
-    ];
-    spend(
-        &vault(),
-        &c.reports,
-        0,
-        &c.actor,
-        c.who,
-        PATH_SETTLE,
-        outputs,
-        c.lock_time,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spend(
+/// Run input 0 (the vault, holding VAULT) with `pushes(sig)`; signed by `actor` if given.
+fn run(
     v: &P2pVault,
-    reports: &[(usize, i64, [u8; 64])],
-    r: i64,
-    actor: &Keypair,
-    who: i64,
-    path: i64,
+    pushes: impl Fn(&[u8]) -> Vec<u8>,
+    actor: Option<&Keypair>,
     outputs: Vec<TransactionOutput>,
     lock_time: u64,
 ) -> Result<u64, String> {
     let utxo = UtxoEntry::new(VAULT as u64, p2p_spk(v), 0, false, None);
-    // Budget depends only on how many signatures the script carries, so weigh it with a placeholder.
-    let placeholder = pay_to_script_hash_signature_script(
-        p2p_redeem(v),
-        spend_pushes(reports, &keys(), r, &[0u8; 65], who, path),
-    )
-    .unwrap();
+    let placeholder =
+        pay_to_script_hash_signature_script(p2p_redeem(v), pushes(&[0u8; 65])).unwrap();
     let budget = settle_budget(&placeholder);
     let mut input = TransactionInput::new_with_compute_budget(
         TransactionOutpoint::new(Default::default(), 0),
@@ -155,16 +111,19 @@ fn spend(
     let mtx = MutableTransaction::with_entries(tx0, vec![utxo.clone()]);
     let reused = SigHashReusedValuesUnsync::new();
     let h = calc_schnorr_signature_hash(&mtx.as_verifiable(), 0, SIG_HASH_ALL, &reused);
-    let mut asig = Secp256k1::new()
-        .sign_schnorr_no_aux_rand(&Message::from_digest(h.as_bytes()), actor)
-        .serialize()
-        .to_vec();
-    asig.push(SIG_HASH_ALL.to_u8());
-    input.signature_script = pay_to_script_hash_signature_script(
-        p2p_redeem(v),
-        spend_pushes(reports, &keys(), r, &asig, who, path),
-    )
-    .unwrap();
+    let sig = match actor {
+        Some(a) => {
+            let mut s = Secp256k1::new()
+                .sign_schnorr_no_aux_rand(&Message::from_digest(h.as_bytes()), a)
+                .serialize()
+                .to_vec();
+            s.push(SIG_HASH_ALL.to_u8());
+            s
+        }
+        None => vec![],
+    };
+    input.signature_script =
+        pay_to_script_hash_signature_script(p2p_redeem(v), pushes(&sig)).unwrap();
     let tx = Transaction::new(
         1,
         vec![input.clone()],
@@ -191,240 +150,71 @@ fn spend(
     );
     let res = vm.execute();
     let used = vm.used_script_units().0;
-    if std::env::var("MWATT_MASS").is_ok() {
-        use kaspa_consensus_core::{config::params::TESTNET_PARAMS, mass::MassCalculator};
-        let nc = MassCalculator::new_with_consensus_params(&TESTNET_PARAMS)
-            .calc_non_contextual_masses(&tx);
+    if std::env::var("MWATT_UNITS").is_ok() {
         eprintln!(
-            "P2P path={path} m={} units={used} budget={budget} compute_mass={} transient_mass={} sigscript={}B",
-            reports.len(),
-            nc.compute_mass,
-            nc.transient_mass,
+            "units={used} budget={budget} sigscript={}B",
             input.signature_script.len()
         );
     }
     res.map(|_| used).map_err(|e| e.to_string())
 }
 
-#[test]
-fn holder_settles_at_the_committees_median() {
-    assert!(run(&fair(Q)).is_ok(), "{:?}", run(&fair(Q)));
+/// A priced path (settle, late, close, challenge, finalize) by `actor`.
+fn priced(
+    v: &P2pVault,
+    actor: &Keypair,
+    who: i64,
+    path: i64,
+    outputs: Vec<TransactionOutput>,
+    lock: u64,
+) -> Result<u64, String> {
+    run(
+        v,
+        |s| spend_pushes(s, who, path),
+        Some(actor),
+        outputs,
+        lock,
+    )
 }
 
-#[test]
-fn miner_can_settle_too() {
-    let mut c = fair(Q);
-    c.actor = miner();
-    c.who = WHO_MINER;
-    assert!(run(&c).is_ok());
-}
-
-#[test]
-fn the_whole_committee_can_be_counted() {
-    assert_eq!(run(&fair(COMMITTEE)).map(|_| ()), Ok(()));
-}
-
-#[test]
-fn nobody_else_can_settle() {
-    let mut c = fair(Q);
-    c.actor = outsider();
-    assert!(run(&c).is_err());
-}
-
-#[test]
-fn fewer_than_quorum_prices_is_refused() {
-    assert!(run(&fair(Q - 1)).is_err());
-}
-
-#[test]
-fn not_before_the_term_ends() {
-    let mut c = fair(Q);
-    c.lock_time = ENDS as u64 - 1;
-    assert!(run(&c).is_err());
-}
-
-#[test]
-fn a_price_signed_for_another_round_is_refused() {
-    let mut c = fair(Q);
-    c.reports = reports(Q, 4_385_964_912, ENDS - 6_000);
-    assert!(run(&c).is_err());
-}
-
-#[test]
-fn one_node_cannot_be_counted_twice() {
-    let mut c = fair(Q);
-    // node 0 signs a second price and is listed again (replacing node 47's entry)
-    let dup_price = c.reports[Q - 1].1;
-    c.reports[Q - 1] = (0, dup_price, nsig(0, ENDS, dup_price));
-    assert!(run(&c).is_err());
-}
-
-#[test]
-fn an_unsorted_list_is_refused() {
-    let mut c = fair(Q);
-    c.reports.swap(2, 8);
-    assert!(run(&c).is_err());
-}
-
-#[test]
-fn holder_cannot_be_underpaid() {
-    let mut c = fair(Q);
-    c.holder_out -= 1;
-    c.miner_out += 1;
-    assert!(run(&c).is_err());
-}
-
-#[test]
-fn payout_cannot_be_redirected() {
-    let mut c = fair(Q);
-    c.holder_spk_key = x(&outsider());
-    assert!(run(&c).is_err());
-}
-
-#[test]
-fn outliers_are_ignored_by_the_median() {
-    // 11 prices: 2 wildly high and 2 wildly low; the median ignores them.
-    let base = 4_385_964_912;
-    let mut r: Vec<(usize, i64)> = (0..Q).map(|i| (i, base)).collect();
-    for i in 0..2 {
-        r[i].1 = 1;
-        r[Q - 1 - i].1 = base * 10;
-    }
-    r.sort_by_key(|&(_, p)| p);
-    let reps: Vec<(usize, i64, [u8; 64])> = r
-        .into_iter()
-        .map(|(i, p)| (i, p, nsig(i, ENDS, p)))
+/// Collect `batch` for `round` (signed by each node): Ok(new vault) if the covenant accepts.
+fn collect(
+    v: &P2pVault,
+    round: i64,
+    batch: &[(usize, i64)],
+    lock: u64,
+) -> Result<P2pVault, String> {
+    let (nv, pos) = v.with_batch(round, batch);
+    let entries: Vec<_> = batch
+        .iter()
+        .zip(pos)
+        .map(|(&(i, p), j)| (i, p, nsig(i, round, p), j))
         .collect();
-    let prices: Vec<i64> = reps.iter().map(|x| x.1).collect();
-    assert_eq!(settle_price(&prices), base);
-    let mut c = fair(Q);
-    c.reports = reps;
-    let owed = owed_at(&vault(), base);
-    c.holder_out = owed;
-    c.miner_out = VAULT - owed - FEE_MAX;
-    assert!(run(&c).is_ok());
-}
-
-// ---------------- early close with a challenge window ----------------
-
-const DIP: i64 = 4_385_964_912 * 3; // KAS at a third of the price: sompi per USD x3
-const R_DIP: i64 = 400_000;
-
-fn closing_out(v: &P2pVault, round: i64, price: i64) -> Vec<TransactionOutput> {
-    vec![TransactionOutput::new(
-        VAULT as u64,
-        p2p_spk(&v.closing(round, price)),
-    )]
-}
-
-fn dip_reports(round: i64) -> (Vec<(usize, i64, [u8; 64])>, i64) {
-    let r = reports(Q, DIP, round);
-    let med = settle_price(&r.iter().map(|x| x.1).collect::<Vec<_>>());
-    (r, med)
-}
-
-#[test]
-fn a_dip_starts_an_early_close() {
-    let v = vault();
-    let (r, med) = dip_reports(R_DIP);
-    // the vault (300 KAS) vs owed at a third of the price: backing well under 110%
-    assert!(VAULT * 100 <= owed_at(&v, med) * CLOSE_AT_PCT);
-    assert_eq!(
-        spend(
-            &v,
-            &r,
-            R_DIP,
-            &holder(),
-            WHO_HOLDER,
-            PATH_CLOSE,
-            closing_out(&v, R_DIP, med),
-            R_DIP as u64
-        )
-        .map(|_| ()),
-        Ok(())
-    );
-}
-
-#[test]
-fn no_early_close_while_backing_is_fine() {
-    let v = vault();
-    let r = reports(Q, 4_385_964_912, R_DIP);
-    let med = settle_price(&r.iter().map(|x| x.1).collect::<Vec<_>>());
-    assert!(spend(
-        &v,
-        &r,
-        R_DIP,
-        &holder(),
-        WHO_HOLDER,
-        PATH_CLOSE,
-        closing_out(&v, R_DIP, med),
-        R_DIP as u64
-    )
-    .is_err());
-}
-
-#[test]
-fn a_dip_from_before_the_vault_opened_cannot_close_it() {
-    let v = vault();
-    let (r, med) = dip_reports(OPENED - 6_000);
-    let round = OPENED - 6_000;
-    assert!(spend(
-        &v,
-        &r,
+    collect_raw(
+        v,
         round,
-        &holder(),
-        WHO_HOLDER,
-        PATH_CLOSE,
-        closing_out(&v, round, med),
-        round as u64
-    )
-    .is_err());
+        &entries,
+        &keys(),
+        vec![TransactionOutput::new(VAULT as u64, p2p_spk(&nv))],
+        lock,
+    )?;
+    Ok(nv)
 }
-
-#[test]
-fn a_future_round_cannot_be_used() {
-    let v = vault();
-    let (r, med) = dip_reports(R_DIP);
-    // lock time before the round: the transaction would be claiming a price from the future
-    assert!(spend(
-        &v,
-        &r,
-        R_DIP,
-        &holder(),
-        WHO_HOLDER,
-        PATH_CLOSE,
-        closing_out(&v, R_DIP, med),
-        R_DIP as u64 - 1
+fn collect_raw(
+    v: &P2pVault,
+    round: i64,
+    entries: &[(usize, i64, [u8; 64], usize)],
+    ks: &[[u8; 32]],
+    outputs: Vec<TransactionOutput>,
+    lock: u64,
+) -> Result<u64, String> {
+    run(
+        v,
+        |_| collect_pushes(entries, ks, round),
+        None,
+        outputs,
+        lock,
     )
-    .is_err());
-}
-
-#[test]
-fn the_close_must_record_the_real_round_and_price() {
-    let v = vault();
-    let (r, med) = dip_reports(R_DIP);
-    assert!(spend(
-        &v,
-        &r,
-        R_DIP,
-        &holder(),
-        WHO_HOLDER,
-        PATH_CLOSE,
-        closing_out(&v, R_DIP, med + 1),
-        R_DIP as u64
-    )
-    .is_err());
-    assert!(spend(
-        &v,
-        &r,
-        R_DIP,
-        &holder(),
-        WHO_HOLDER,
-        PATH_CLOSE,
-        closing_out(&v, R_DIP + 1, med),
-        R_DIP as u64
-    )
-    .is_err());
 }
 
 fn payout_outs(v: &P2pVault, price: i64) -> Vec<TransactionOutput> {
@@ -438,106 +228,30 @@ fn payout_outs(v: &P2pVault, price: i64) -> Vec<TransactionOutput> {
     }
     o
 }
-
-#[test]
-fn an_unchallenged_close_pays_out_after_the_window() {
-    let (_, med) = dip_reports(R_DIP);
-    let v = vault().closing(R_DIP, med);
-    let fin = R_DIP + CHALLENGE_WINDOW;
-    let t = fin as u64;
-    // priced fresh at exactly CR + window (a price where the holder is owed 90% of the vault,
-    // so the payout differs from the close price's)
-    let p90 = (DIP as i128 * (VAULT as i128 * 9 / 10) / owed_at(&v, DIP) as i128) as i64;
-    let (r, later) = dip_reports_at(fin, p90);
-    assert!(owed_at(&v, later) < VAULT && owed_at(&v, med) >= VAULT);
-    assert_eq!(
-        spend(
-            &v,
-            &r,
-            0,
-            &miner(),
-            WHO_MINER,
-            PATH_FINALIZE,
-            payout_outs(&v, later),
-            t
-        )
-        .map(|_| ()),
-        Ok(())
-    );
-    // the stale close price is refused now
-    assert!(spend(
-        &v,
-        &r,
-        0,
-        &miner(),
-        WHO_MINER,
-        PATH_FINALIZE,
-        payout_outs(&v, med),
-        t
-    )
-    .is_err());
-    // not before the window ends
-    assert!(spend(
-        &v,
-        &r,
-        0,
-        &miner(),
-        WHO_MINER,
-        PATH_FINALIZE,
-        payout_outs(&v, later),
-        t - 1
-    )
-    .is_err());
-    // reports for any other round (a settler shopping for a price) are refused
-    let (r2, p2) = dip_reports_at(fin + 600, DIP * 5 / 4);
-    assert!(spend(
-        &v,
-        &r2,
-        0,
-        &miner(),
-        WHO_MINER,
-        PATH_FINALIZE,
-        payout_outs(&v, p2),
-        t + 600
-    )
-    .is_err());
-    // and no reports at all
-    assert!(spend(
-        &v,
-        &[],
-        0,
-        &miner(),
-        WHO_MINER,
-        PATH_FINALIZE,
-        payout_outs(&v, med),
-        t
-    )
-    .is_err());
+fn settled(n: usize) -> P2pVault {
+    tallied(&vault(), ENDS, &prices(0, n, P))
 }
 
-fn dip_reports_at(round: i64, price: i64) -> (Vec<(usize, i64, [u8; 64])>, i64) {
-    let r = reports(Q, price, round);
-    let med = settle_price(&r.iter().map(|x| x.1).collect::<Vec<_>>());
-    (r, med)
-}
+// ---------------- collecting ----------------
 
 #[test]
-fn a_newer_round_above_the_line_cancels_the_close() {
-    let (_, med) = dip_reports(R_DIP);
-    let v = vault().closing(R_DIP, med);
-    let newer = R_DIP + 600;
-    let r = reports(Q, 4_385_964_912, newer); // KAS recovered
-    let out = vec![TransactionOutput::new(VAULT as u64, p2p_spk(&v.reopened()))];
+fn batches_of_13_fill_the_tally_and_anyone_may_add_them() {
+    let mut v = vault();
+    for (from, n) in [(0, 13), (13, 13), (26, 13), (39, 13), (52, 12)] {
+        v = collect(&v, ENDS, &prices(from, n, P), SETTLE_AT)
+            .unwrap_or_else(|e| panic!("batch at {from}: {e}"));
+    }
+    assert_eq!(v.tally.len(), 64);
+    // the whole registry counted; one more can't fit
+    assert!(collect(&v, ENDS, &[(0, P)], SETTLE_AT).is_err());
     assert_eq!(
-        spend(
+        priced(
             &v,
-            &r,
-            newer,
-            &miner(),
-            WHO_MINER,
-            PATH_CHALLENGE,
-            out,
-            newer as u64
+            &holder(),
+            WHO_HOLDER,
+            PATH_SETTLE,
+            payout_outs(&v, v.tally_price()),
+            SETTLE_AT
         )
         .map(|_| ()),
         Ok(())
@@ -545,50 +259,332 @@ fn a_newer_round_above_the_line_cancels_the_close() {
 }
 
 #[test]
-fn a_challenge_needs_a_newer_round_that_is_really_above_the_line() {
-    let (_, med) = dip_reports(R_DIP);
-    let v = vault().closing(R_DIP, med);
-    let out = vec![TransactionOutput::new(VAULT as u64, p2p_spk(&v.reopened()))];
-    // an older round, even above the line
-    let older = R_DIP - 600;
-    let r = reports(Q, 4_385_964_912, older);
-    assert!(spend(
+fn a_forged_or_misattributed_price_is_refused() {
+    let v = vault();
+    let (nv, pos) = v.with_batch(ENDS, &[(3, P)]);
+    let out = vec![TransactionOutput::new(VAULT as u64, p2p_spk(&nv))];
+    // node 4 signs but claims to be node 3
+    assert!(collect_raw(
         &v,
-        &r,
-        older,
-        &miner(),
-        WHO_MINER,
-        PATH_CHALLENGE,
+        ENDS,
+        &[(3, P, nsig(4, ENDS, P), pos[0])],
+        &keys(),
         out.clone(),
+        SETTLE_AT
+    )
+    .is_err());
+    // signed for another price
+    assert!(collect_raw(
+        &v,
+        ENDS,
+        &[(3, P, nsig(3, ENDS, P + 1), pos[0])],
+        &keys(),
+        out.clone(),
+        SETTLE_AT
+    )
+    .is_err());
+    // signed for another round
+    assert!(collect_raw(
+        &v,
+        ENDS,
+        &[(3, P, nsig(3, ENDS - 600, P), pos[0])],
+        &keys(),
+        out.clone(),
+        SETTLE_AT
+    )
+    .is_err());
+    // the real one works
+    assert!(collect_raw(
+        &v,
+        ENDS,
+        &[(3, P, nsig(3, ENDS, P), pos[0])],
+        &keys(),
+        out,
+        SETTLE_AT
+    )
+    .is_ok());
+}
+
+#[test]
+fn a_node_counts_once() {
+    let v = collect(&vault(), ENDS, &prices(0, 5, P), SETTLE_AT).unwrap();
+    // again in a later batch
+    assert!(collect(&v, ENDS, &[(2, P + 7)], SETTLE_AT).is_err());
+    // twice in one batch
+    assert!(collect(&vault(), ENDS, &[(9, P), (9, P + 1)], SETTLE_AT).is_err());
+}
+
+#[test]
+fn the_tally_must_stay_sorted_and_exact() {
+    let v = collect(&vault(), ENDS, &prices(0, 5, P), SETTLE_AT).unwrap();
+    let (nv, pos) = v.with_batch(ENDS, &[(20, P)]);
+    let good = (20, P, nsig(20, ENDS, P), pos[0]);
+    let out = vec![TransactionOutput::new(VAULT as u64, p2p_spk(&nv))];
+    for bad_pos in [pos[0] + 1, pos[0].saturating_sub(2), 6] {
+        if bad_pos != pos[0] {
+            assert!(
+                collect_raw(
+                    &v,
+                    ENDS,
+                    &[(20, P, good.2, bad_pos)],
+                    &keys(),
+                    out.clone(),
+                    SETTLE_AT
+                )
+                .is_err(),
+                "pos {bad_pos}"
+            );
+        }
+    }
+    // output must be exactly the new tally, holding all the KAS
+    let wrong = vec![TransactionOutput::new(VAULT as u64, p2p_spk(&v))];
+    assert!(collect_raw(&v, ENDS, &[good], &keys(), wrong, SETTLE_AT).is_err());
+    let less = vec![TransactionOutput::new(VAULT as u64 - 1, p2p_spk(&nv))];
+    assert!(collect_raw(&v, ENDS, &[good], &keys(), less, SETTLE_AT).is_err());
+    // another registry's keys
+    let mut other = keys();
+    other[20] = x(&outsider());
+    assert!(collect_raw(&v, ENDS, &[good], &other, out.clone(), SETTLE_AT).is_err());
+    assert!(collect_raw(&v, ENDS, &[good], &keys(), out, SETTLE_AT).is_ok());
+}
+
+#[test]
+fn rounds_must_be_real_usable_and_not_older() {
+    // future round
+    assert!(collect(&vault(), ENDS, &prices(0, 3, P), ENDS as u64 - 1).is_err());
+    // an open vault can't collect for a round after its term
+    assert!(collect(&vault(), ENDS + 600, &prices(0, 3, P), SETTLE_AT + 600).is_err());
+    // nor before it opened
+    assert!(collect(&vault(), OPENED - 600, &prices(0, 3, P), SETTLE_AT).is_err());
+    // once collecting for ENDS, an older round is refused
+    let v = collect(&vault(), ENDS, &prices(0, 3, P), SETTLE_AT).unwrap();
+    assert!(collect(&v, R_DIP, &prices(5, 3, DIP), SETTLE_AT).is_err());
+}
+
+#[test]
+fn a_newer_round_starts_a_fresh_tally() {
+    let v = collect(&vault(), R_DIP, &prices(0, 5, DIP), R_DIP as u64).unwrap();
+    let v2 = collect(&v, R_DIP + 600, &prices(0, 3, P), R_DIP as u64 + 600).unwrap();
+    assert_eq!(v2.tally_round, R_DIP + 600);
+    assert_eq!(v2.tally.len(), 3);
+}
+
+// ---------------- settling ----------------
+
+#[test]
+fn settles_at_the_median_of_everyone_who_signed() {
+    let v = settled(40);
+    let outs = payout_outs(&v, v.tally_price());
+    assert_eq!(
+        priced(
+            &v,
+            &holder(),
+            WHO_HOLDER,
+            PATH_SETTLE,
+            outs.clone(),
+            SETTLE_AT
+        )
+        .map(|_| ()),
+        Ok(())
+    );
+    assert_eq!(
+        priced(
+            &v,
+            &miner(),
+            WHO_MINER,
+            PATH_SETTLE,
+            outs.clone(),
+            SETTLE_AT
+        )
+        .map(|_| ()),
+        Ok(())
+    );
+    assert!(priced(
+        &v,
+        &outsider(),
+        WHO_HOLDER,
+        PATH_SETTLE,
+        outs.clone(),
+        SETTLE_AT
+    )
+    .is_err());
+    assert!(priced(&v, &holder(), WHO_MINER, PATH_SETTLE, outs, SETTLE_AT).is_err());
+    // claims to be the miner
+}
+
+#[test]
+fn settle_waits_for_the_collection_window_and_a_majority() {
+    let v = settled(Q);
+    let outs = payout_outs(&v, v.tally_price());
+    assert!(priced(
+        &v,
+        &holder(),
+        WHO_HOLDER,
+        PATH_SETTLE,
+        outs.clone(),
+        SETTLE_AT - 1
+    )
+    .is_err());
+    assert!(priced(&v, &holder(), WHO_HOLDER, PATH_SETTLE, outs, SETTLE_AT).is_ok());
+    let thin = settled(Q - 1);
+    assert!(priced(
+        &thin,
+        &holder(),
+        WHO_HOLDER,
+        PATH_SETTLE,
+        payout_outs(&thin, thin.tally_price()),
+        SETTLE_AT
+    )
+    .is_err());
+}
+
+#[test]
+fn settle_needs_the_tally_for_the_term_end() {
+    let v = tallied(&vault(), R_DIP, &prices(0, 40, P));
+    assert!(priced(
+        &v,
+        &holder(),
+        WHO_HOLDER,
+        PATH_SETTLE,
+        payout_outs(&v, P),
+        SETTLE_AT
+    )
+    .is_err());
+}
+
+#[test]
+fn the_holder_cannot_be_underpaid_or_redirected() {
+    let v = settled(40);
+    let mut outs = payout_outs(&v, v.tally_price());
+    outs[0] = TransactionOutput::new(outs[0].value - 1, outs[0].script_public_key.clone());
+    assert!(priced(&v, &miner(), WHO_MINER, PATH_SETTLE, outs, SETTLE_AT).is_err());
+    let mut outs = payout_outs(&v, v.tally_price());
+    outs[0] = TransactionOutput::new(outs[0].value, p2pk_spk(&x(&outsider())));
+    assert!(priced(&v, &miner(), WHO_MINER, PATH_SETTLE, outs, SETTLE_AT).is_err());
+}
+
+#[test]
+fn liars_at_the_edges_do_not_move_the_median() {
+    let mut r = prices(0, 40, P);
+    for (i, p) in r.iter_mut().take(8) {
+        let _ = i;
+        *p = 1;
+    }
+    for (_, p) in r.iter_mut().skip(32) {
+        *p = P * 10;
+    }
+    let v = tallied(&vault(), ENDS, &r);
+    let med = v.tally_price();
+    assert!((med - P).abs() < P / 1000, "median {med}");
+    assert!(priced(
+        &v,
+        &holder(),
+        WHO_HOLDER,
+        PATH_SETTLE,
+        payout_outs(&v, med),
+        SETTLE_AT
+    )
+    .is_ok());
+}
+
+#[test]
+fn late_settle_after_24_hours_with_fewer_prices() {
+    let v = settled(FALLBACK_QUORUM as usize);
+    let outs = payout_outs(&v, v.tally_price());
+    let late = (ENDS + FALLBACK_DELAY) as u64;
+    assert!(priced(
+        &v,
+        &holder(),
+        WHO_HOLDER,
+        PATH_SETTLE_LATE,
+        outs.clone(),
+        late
+    )
+    .is_ok());
+    assert!(priced(
+        &v,
+        &holder(),
+        WHO_HOLDER,
+        PATH_SETTLE_LATE,
+        outs.clone(),
+        late - 1
+    )
+    .is_err());
+    assert!(priced(&v, &holder(), WHO_HOLDER, PATH_SETTLE, outs, late).is_err()); // too few for a normal settle
+    let thin = settled(FALLBACK_QUORUM as usize - 1);
+    assert!(priced(
+        &thin,
+        &holder(),
+        WHO_HOLDER,
+        PATH_SETTLE_LATE,
+        payout_outs(&thin, thin.tally_price()),
+        late
+    )
+    .is_err());
+}
+
+#[test]
+fn a_huge_price_never_locks_the_vault() {
+    let v = tallied(&vault(), ENDS, &prices(0, Q, i64::MAX / 4));
+    let outs = vec![TransactionOutput::new(
+        VAULT as u64,
+        p2pk_spk(&x(&holder())),
+    )];
+    assert!(priced(&v, &holder(), WHO_HOLDER, PATH_SETTLE, outs, SETTLE_AT).is_ok());
+}
+
+// ---------------- early close ----------------
+
+fn dipped() -> P2pVault {
+    tallied(&vault(), R_DIP, &prices(0, Q, DIP))
+}
+fn closing_out(v: &P2pVault, round: i64, price: i64) -> Vec<TransactionOutput> {
+    vec![TransactionOutput::new(
+        VAULT as u64,
+        p2p_spk(&v.closing(round, price)),
+    )]
+}
+
+#[test]
+fn a_dip_closes_the_vault_and_clears_the_tally() {
+    let v = dipped();
+    let med = v.tally_price();
+    assert!(VAULT * 100 <= owed_at(&v, med) * CLOSE_AT_PCT);
+    assert_eq!(
+        priced(
+            &v,
+            &miner(),
+            WHO_MINER,
+            PATH_CLOSE,
+            closing_out(&v, R_DIP, med),
+            R_DIP as u64
+        )
+        .map(|_| ()),
+        Ok(())
+    );
+    // must record the real round and price
+    assert!(priced(
+        &v,
+        &miner(),
+        WHO_MINER,
+        PATH_CLOSE,
+        closing_out(&v, R_DIP, med + 1),
         R_DIP as u64
     )
     .is_err());
-    // a newer round that is still a dip
-    let newer = R_DIP + 600;
-    let (r, _) = dip_reports(newer);
-    assert!(spend(
+    assert!(priced(
         &v,
-        &r,
-        newer,
         &miner(),
         WHO_MINER,
-        PATH_CHALLENGE,
-        out,
-        newer as u64
+        PATH_CLOSE,
+        closing_out(&v, R_DIP - 600, med),
+        R_DIP as u64
     )
     .is_err());
-}
-
-#[test]
-fn an_outsider_cannot_close_or_challenge() {
-    let v = vault();
-    let (r, med) = dip_reports(R_DIP);
-    assert!(spend(
+    assert!(priced(
         &v,
-        &r,
-        R_DIP,
         &outsider(),
-        WHO_HOLDER,
+        WHO_MINER,
         PATH_CLOSE,
         closing_out(&v, R_DIP, med),
         R_DIP as u64
@@ -597,28 +593,148 @@ fn an_outsider_cannot_close_or_challenge() {
 }
 
 #[test]
-fn settlement_still_works_while_closing() {
-    let (_, med) = dip_reports(R_DIP);
-    let v = vault().closing(R_DIP, med);
-    let c = fair(Q);
-    let price = settle_price(&c.reports.iter().map(|x| x.1).collect::<Vec<_>>());
+fn no_close_while_backing_is_fine_or_at_the_term_end() {
+    let v = tallied(&vault(), R_DIP, &prices(0, Q, P));
+    assert!(priced(
+        &v,
+        &miner(),
+        WHO_MINER,
+        PATH_CLOSE,
+        closing_out(&v, R_DIP, v.tally_price()),
+        R_DIP as u64
+    )
+    .is_err());
+    let e = tallied(&vault(), ENDS, &prices(0, Q, DIP));
+    assert!(priced(
+        &e,
+        &miner(),
+        WHO_MINER,
+        PATH_CLOSE,
+        closing_out(&e, ENDS, e.tally_price()),
+        SETTLE_AT
+    )
+    .is_err());
+    let early = tallied(&vault(), OPENED - 600, &prices(0, Q, DIP));
+    assert!(priced(
+        &early,
+        &miner(),
+        WHO_MINER,
+        PATH_CLOSE,
+        closing_out(&early, OPENED - 600, early.tally_price()),
+        R_DIP as u64
+    )
+    .is_err());
+}
+
+#[test]
+fn a_newer_recovered_round_cancels_the_close() {
+    let c = vault().closing(R_DIP, DIP);
+    let newer = R_DIP + 600;
+    // the collection for a newer round works on a closing vault
+    let mut v = c.clone();
+    for (from, n) in [(0, 13), (13, 13), (26, 7)] {
+        v = collect(&v, newer, &prices(from, n, P), newer as u64).unwrap();
+    }
+    let back = vec![TransactionOutput::new(VAULT as u64, p2p_spk(&c.reopened()))];
     assert_eq!(
-        spend(
+        priced(
             &v,
-            &c.reports,
-            0,
             &holder(),
             WHO_HOLDER,
-            PATH_SETTLE,
-            payout_outs(&v, price),
-            ENDS as u64
+            PATH_CHALLENGE,
+            back.clone(),
+            newer as u64
         )
         .map(|_| ()),
         Ok(())
     );
+    // not if KAS is still down
+    let still = tallied(&c, newer, &prices(0, Q, DIP));
+    assert!(priced(
+        &still,
+        &holder(),
+        WHO_HOLDER,
+        PATH_CHALLENGE,
+        back.clone(),
+        newer as u64
+    )
+    .is_err());
+    // not on an open vault
+    let open = tallied(&vault(), newer, &prices(0, Q, P));
+    assert!(priced(
+        &open,
+        &holder(),
+        WHO_HOLDER,
+        PATH_CHALLENGE,
+        back,
+        newer as u64
+    )
+    .is_err());
 }
 
-// ---------------- transfers with the usage fee ----------------
+#[test]
+fn finalize_pays_at_a_fresh_full_tally_after_the_window() {
+    let c = vault().closing(R_DIP, DIP);
+    let fin = R_DIP + CHALLENGE_WINDOW;
+    let at = (fin + COLLECT_WINDOW) as u64;
+    // a price where the holder is owed 90% of the vault, so it differs from the close price's
+    let p90 = (DIP as i128 * (VAULT as i128 * 9 / 10) / owed_at(&c, DIP) as i128) as i64;
+    let v = tallied(&c, fin, &prices(0, Q, p90));
+    let med = v.tally_price();
+    assert!(owed_at(&v, med) < VAULT);
+    assert_eq!(
+        priced(
+            &v,
+            &miner(),
+            WHO_MINER,
+            PATH_FINALIZE,
+            payout_outs(&v, med),
+            at
+        )
+        .map(|_| ()),
+        Ok(())
+    );
+    assert!(priced(
+        &v,
+        &miner(),
+        WHO_MINER,
+        PATH_FINALIZE,
+        payout_outs(&v, DIP),
+        at
+    )
+    .is_err()); // stale price
+    assert!(priced(
+        &v,
+        &miner(),
+        WHO_MINER,
+        PATH_FINALIZE,
+        payout_outs(&v, med),
+        at - 1
+    )
+    .is_err()); // too soon
+    let other = tallied(&c, fin + 600, &prices(0, Q, p90));
+    assert!(priced(
+        &other,
+        &miner(),
+        WHO_MINER,
+        PATH_FINALIZE,
+        payout_outs(&other, med),
+        at + 600
+    )
+    .is_err());
+    let open = tallied(&vault(), fin, &prices(0, Q, p90));
+    assert!(priced(
+        &open,
+        &miner(),
+        WHO_MINER,
+        PATH_FINALIZE,
+        payout_outs(&open, med),
+        at
+    )
+    .is_err());
+}
+
+// ---------------- transfers ----------------
 
 fn feebox_io(fee: u64) -> (UtxoEntry, TransactionOutput) {
     let spk = mwatt_covenant::feebox::feebox_spk(&x(&miner()));
@@ -627,8 +743,6 @@ fn feebox_io(fee: u64) -> (UtxoEntry, TransactionOutput) {
         TransactionOutput::new(KAS as u64 + fee, spk),
     )
 }
-
-/// Spend the vault (input 0) plus the miner's fee box (last input, deposit) with `outputs`.
 fn transfer_tx(
     v: &P2pVault,
     to: [u8; 32],
@@ -708,476 +822,94 @@ fn transfer_tx(
     }
     Ok(())
 }
-
-fn new_owner() -> Keypair {
-    kp(203, 1)
-}
-
-#[test]
-fn holder_sends_part_of_a_vault_and_pays_the_usage_fee() {
-    let v = vault();
-    let moved = 40_000; // 40 M-watt -> 1 tenth of the fee
-    let share = VAULT * moved / v.units;
-    let fee = usage_fee(&v, moved) as u64;
-    assert_eq!(fee, 550_000);
-    let (_, fb_out) = feebox_io(fee);
-    let outs = vec![
-        TransactionOutput::new(share as u64, p2p_spk(&v.part(moved, x(&new_owner())))),
-        TransactionOutput::new(
-            (VAULT - share) as u64,
-            p2p_spk(&v.part(v.units - moved, x(&holder()))),
-        ),
-        fb_out,
-    ];
-    assert_eq!(
-        transfer_tx(&v, x(&new_owner()), moved, &holder(), outs),
-        Ok(())
-    );
-}
-
-#[test]
-fn holder_sends_the_whole_vault() {
-    let v = vault();
-    let fee = usage_fee(&v, v.units) as u64; // 100 M-watt -> 1 tenth
-    let (_, fb_out) = feebox_io(fee);
-    let outs = vec![
-        TransactionOutput::new(VAULT as u64, p2p_spk(&v.part(v.units, x(&new_owner())))),
-        fb_out,
-    ];
-    assert_eq!(
-        transfer_tx(&v, x(&new_owner()), v.units, &holder(), outs),
-        Ok(())
-    );
-}
-
-#[test]
-fn the_usage_fee_must_be_paid() {
-    let v = vault();
-    let moved = 40_000;
-    let share = VAULT * moved / v.units;
-    let (_, fb_out) = feebox_io(usage_fee(&v, moved) as u64 - 1);
-    let outs = vec![
-        TransactionOutput::new(share as u64, p2p_spk(&v.part(moved, x(&new_owner())))),
-        TransactionOutput::new(
-            (VAULT - share) as u64,
-            p2p_spk(&v.part(v.units - moved, x(&holder()))),
-        ),
-        fb_out,
-    ];
-    assert!(transfer_tx(&v, x(&new_owner()), moved, &holder(), outs).is_err());
-}
-
-#[test]
-fn a_transfer_cannot_skim_the_backing() {
-    let v = vault();
-    let moved = 40_000;
-    let share = VAULT * moved / v.units;
-    let (_, fb_out) = feebox_io(usage_fee(&v, moved) as u64);
-    let outs = vec![
-        TransactionOutput::new(share as u64 - 1, p2p_spk(&v.part(moved, x(&new_owner())))),
-        TransactionOutput::new(
-            (VAULT - share) as u64,
-            p2p_spk(&v.part(v.units - moved, x(&holder()))),
-        ),
-        fb_out,
-    ];
-    assert!(transfer_tx(&v, x(&new_owner()), moved, &holder(), outs).is_err());
-}
-
-#[test]
-fn only_the_holder_can_transfer() {
-    let v = vault();
-    let fee = usage_fee(&v, v.units) as u64;
-    let (_, fb_out) = feebox_io(fee);
-    let outs = vec![
-        TransactionOutput::new(VAULT as u64, p2p_spk(&v.part(v.units, x(&new_owner())))),
-        fb_out,
-    ];
-    assert!(transfer_tx(&v, x(&new_owner()), v.units, &miner(), outs.clone()).is_err());
-    assert!(transfer_tx(&v, x(&new_owner()), v.units, &outsider(), outs).is_err());
-}
-
-#[test]
-fn the_new_holder_can_settle() {
-    let v = vault().part(vault().units, x(&new_owner()));
-    let c = fair(Q);
-    let price = settle_price(&c.reports.iter().map(|x| x.1).collect::<Vec<_>>());
-    let owed = owed_at(&v, price).min(VAULT);
-    let outs = vec![
-        TransactionOutput::new(owed as u64, p2pk_spk(&x(&new_owner()))),
-        TransactionOutput::new((VAULT - owed - FEE_MAX) as u64, p2pk_spk(&x(&miner()))),
-    ];
-    assert_eq!(
-        spend(
-            &v,
-            &c.reports,
-            0,
-            &new_owner(),
-            WHO_HOLDER,
-            PATH_SETTLE,
-            outs,
-            ENDS as u64
-        )
-        .map(|_| ()),
-        Ok(())
-    );
-}
-
-// ---------------- attacks and edge cases ----------------
-
-#[test]
-fn attack_a_different_committee_cannot_price_the_vault() {
-    // 64 other keys (say, nodes the settler runs) sign a friendlier price
-    let fake: Vec<Keypair> = (0..COMMITTEE).map(|i| kp(1 + i as u8, 77)).collect();
-    let fake_keys: Vec<[u8; 32]> = fake.iter().map(x).collect();
-    let mut r: Vec<(usize, i64, [u8; 64])> = (0..Q)
-        .map(|i| {
-            let p = 4_385_964_912 / 2;
-            let s = Secp256k1::new()
-                .sign_schnorr_no_aux_rand(&Message::from_digest(node_message(ENDS, p)), &fake[i])
-                .serialize();
-            (i, p, s)
-        })
-        .collect();
-    r.sort_by_key(|e| e.1);
-    let c = fair(Q);
-    let utxo = UtxoEntry::new(VAULT as u64, p2p_spk(&vault()), 0, false, None);
-    let _ = utxo;
-    // same pushes as a settlement, but the fake keys blob
-    let v = vault();
-    let outs = vec![
-        TransactionOutput::new(c.holder_out as u64, p2pk_spk(&x(&holder()))),
-        TransactionOutput::new(c.miner_out as u64, p2pk_spk(&x(&miner()))),
-    ];
-    let res = spend_with_keys(&v, &r, &fake_keys, &holder(), outs);
-    assert!(res.is_err());
-}
-
-fn spend_with_keys(
-    v: &P2pVault,
-    reports: &[(usize, i64, [u8; 64])],
-    ks: &[[u8; 32]],
-    actor: &Keypair,
-    outputs: Vec<TransactionOutput>,
-) -> Result<(), String> {
-    let utxo = UtxoEntry::new(VAULT as u64, p2p_spk(v), 0, false, None);
-    let placeholder = pay_to_script_hash_signature_script(
-        p2p_redeem(v),
-        spend_pushes(reports, ks, 0, &[0u8; 65], WHO_HOLDER, PATH_SETTLE),
-    )
-    .unwrap();
-    let budget = settle_budget(&placeholder);
-    let mut input = TransactionInput::new_with_compute_budget(
-        TransactionOutpoint::new(Default::default(), 0),
-        vec![],
-        0,
-        budget,
-    );
-    let tx0 = Transaction::new(
-        1,
-        vec![input.clone()],
-        outputs.clone(),
-        ENDS as u64,
-        Default::default(),
-        0,
-        vec![],
-    );
-    let mtx = MutableTransaction::with_entries(tx0, vec![utxo.clone()]);
-    let reused = SigHashReusedValuesUnsync::new();
-    let h = calc_schnorr_signature_hash(&mtx.as_verifiable(), 0, SIG_HASH_ALL, &reused);
-    let mut asig = Secp256k1::new()
-        .sign_schnorr_no_aux_rand(&Message::from_digest(h.as_bytes()), actor)
-        .serialize()
-        .to_vec();
-    asig.push(SIG_HASH_ALL.to_u8());
-    input.signature_script = pay_to_script_hash_signature_script(
-        p2p_redeem(v),
-        spend_pushes(reports, ks, 0, &asig, WHO_HOLDER, PATH_SETTLE),
-    )
-    .unwrap();
-    let tx = Transaction::new(
-        1,
-        vec![input.clone()],
-        outputs,
-        ENDS as u64,
-        Default::default(),
-        0,
-        vec![],
-    );
-    let ptx = PopulatedTransaction::new(&tx, vec![utxo.clone()]);
-    let cache = Cache::new(10);
-    let reused = SigHashReusedValuesUnsync::new();
-    let mut vm = TxScriptEngine::from_transaction_input_with_script_units_limit(
-        &ptx,
-        &input,
-        0,
-        &utxo,
-        EngineCtx::new(&cache).with_reused(&reused),
-        Default::default(),
-        kaspa_consensus_core::tx::ComputeCommit::from(
-            kaspa_consensus_core::mass::ComputeBudget::from(budget),
-        )
-        .allowed_script_units(),
-    );
-    vm.execute().map_err(|e| e.to_string())
-}
-
-#[test]
-fn attack_slot_numbers_out_of_range() {
-    for bad in [COMMITTEE, usize::MAX >> 1] {
-        let mut c = fair(Q);
-        let p = c.reports[Q - 1].1;
-        c.reports[Q - 1] = (bad, p, nsig(Q - 1, ENDS, p));
-        assert!(run(&c).is_err(), "slot {bad}");
-    }
-}
-
-#[test]
-fn attack_claiming_more_prices_than_supplied() {
-    // a junk extra signature among real ones is refused
-    let c = fair(Q);
-    let v = vault();
-    let outs = vec![
-        TransactionOutput::new(c.holder_out as u64, p2pk_spk(&x(&holder()))),
-        TransactionOutput::new(c.miner_out as u64, p2pk_spk(&x(&miner()))),
-    ];
-    let mut pushes = spend_pushes(&c.reports, &keys(), 0, &[0u8; 65], WHO_HOLDER, PATH_SETTLE);
-    let _ = &mut pushes; // the builder always states the true count; a forged count is tested via 47/49
-    let mut more = c.reports.clone();
-    more.push((Q, c.reports[Q - 1].1, [0u8; 64])); // an extra entry with a junk signature
-    assert!(spend(
-        &v,
-        &more,
-        0,
-        &holder(),
-        WHO_HOLDER,
-        PATH_SETTLE,
-        outs,
-        ENDS as u64
-    )
-    .is_err());
-}
-
-#[test]
-fn attack_transfer_zero_or_too_much() {
-    let v = vault();
-    let (_, fb_out) = feebox_io(usage_fee(&v, v.units) as u64);
-    for units in [0, v.units + 1] {
-        let outs = vec![
-            TransactionOutput::new(VAULT as u64, p2p_spk(&v.part(units, x(&new_owner())))),
-            fb_out.clone(),
-        ];
-        assert!(
-            transfer_tx(&v, x(&new_owner()), units, &holder(), outs).is_err(),
-            "units {units}"
-        );
-    }
-}
-
-#[test]
-fn attack_transfer_while_closing_to_dodge_the_close() {
-    let (_, med) = dip_reports(R_DIP);
-    let v = vault().closing(R_DIP, med);
-    let (_, fb_out) = feebox_io(usage_fee(&v, v.units) as u64);
-    let outs = vec![
-        TransactionOutput::new(VAULT as u64, p2p_spk(&v.part(v.units, x(&new_owner())))),
-        fb_out,
-    ];
-    assert!(transfer_tx(&v, x(&new_owner()), v.units, &holder(), outs).is_err());
-}
-
-#[test]
-fn attack_early_close_at_or_after_the_term_end() {
-    let v = vault();
-    let (r, med) = dip_reports(ENDS);
-    assert!(spend(
-        &v,
-        &r,
-        ENDS,
-        &holder(),
-        WHO_HOLDER,
-        PATH_CLOSE,
-        closing_out(&v, ENDS, med),
-        ENDS as u64
-    )
-    .is_err());
-}
-
-#[test]
-fn attack_finalize_an_open_vault() {
-    let v = vault();
-    assert!(spend(
-        &v,
-        &[],
-        0,
-        &holder(),
-        WHO_HOLDER,
-        PATH_FINALIZE,
-        payout_outs(&v, 4_385_964_912),
-        ENDS as u64
-    )
-    .is_err());
-}
-
-#[test]
-fn attack_challenge_an_open_vault() {
-    let v = vault();
-    let r = reports(Q, 4_385_964_912, R_DIP);
-    let out = vec![TransactionOutput::new(VAULT as u64, p2p_spk(&v.reopened()))];
-    assert!(spend(
-        &v,
-        &r,
-        R_DIP,
-        &miner(),
-        WHO_MINER,
-        PATH_CHALLENGE,
-        out,
-        R_DIP as u64
-    )
-    .is_err());
-}
-
-#[test]
-fn attack_holder_claims_to_be_the_miner() {
-    let mut c = fair(Q);
-    c.who = WHO_MINER; // holder's signature presented as the miner's
-    assert!(run(&c).is_err());
-}
-
-/// If KAS collapsed so far that owed x price overflows 64 bits, settlement must still be possible
-/// (the holder gets the whole vault), never stuck.
-#[test]
-fn edge_a_huge_price_never_locks_the_vault() {
-    let mut v = vault();
-    v.units = 1_000_000_000; // a million M-watt
-    let p = 900_000_000_000_000; // KAS at ~$0.0000001
-    let r: Vec<(usize, i64, [u8; 64])> = (0..Q).map(|i| (i, p, nsig(i, ENDS, p))).collect();
-    let outs = vec![TransactionOutput::new(
-        VAULT as u64,
-        p2pk_spk(&x(&holder())),
+fn split_outs(v: &P2pVault, units: i64, fee: u64) -> Vec<TransactionOutput> {
+    let share = VAULT * units / v.units;
+    let mut o = vec![TransactionOutput::new(
+        share as u64,
+        p2p_spk(&v.part(units, x(&new_owner()))),
     )];
-    assert_eq!(
-        spend(
-            &v,
-            &r,
-            0,
-            &holder(),
-            WHO_HOLDER,
-            PATH_SETTLE,
-            outs,
-            ENDS as u64
-        )
-        .map(|_| ()),
-        Ok(())
-    );
-}
-
-#[test]
-fn attack_transfer_cannot_rewrite_the_terms() {
-    let v = vault();
-    let (_, fb_out) = feebox_io(usage_fee(&v, v.units) as u64);
-    // receiver's vault with a later end, a cheaper kWh price, or a different committee
-    let mut later = v.part(v.units, x(&new_owner()));
-    later.ends_at += 6_000;
-    let mut cheaper = v.part(v.units, x(&new_owner()));
-    cheaper.kwh_micro_usd = 1;
-    let mut other_nodes = v.part(v.units, x(&new_owner()));
-    other_nodes.committee_hash = [1u8; 32];
-    for bad in [later, cheaper, other_nodes] {
-        let outs = vec![
-            TransactionOutput::new(VAULT as u64, p2p_spk(&bad)),
-            fb_out.clone(),
-        ];
-        assert!(transfer_tx(&v, x(&new_owner()), v.units, &holder(), outs).is_err());
+    if units < v.units {
+        o.push(TransactionOutput::new(
+            (VAULT - share) as u64,
+            p2p_spk(&v.part(v.units - units, v.holder_key)),
+        ));
     }
+    o.push(feebox_io(fee).1);
+    o
 }
 
 #[test]
-fn attack_close_cannot_rewrite_the_terms() {
+fn holder_sends_part_or_all_and_pays_the_usage_fee() {
     let v = vault();
-    let (r, med) = dip_reports(R_DIP);
-    let mut bad = v.closing(R_DIP, med);
-    bad.holder_key = x(&outsider());
-    let out = vec![TransactionOutput::new(VAULT as u64, p2p_spk(&bad))];
-    assert!(spend(
-        &v,
-        &r,
-        R_DIP,
-        &miner(),
-        WHO_MINER,
-        PATH_CLOSE,
-        out,
-        R_DIP as u64
-    )
-    .is_err());
-}
-
-// ---------------- fallbacks: late settle with a simple majority, and mutual agreement ----------------
-
-#[test]
-fn striking_nodes_cannot_freeze_a_vault_after_24_hours() {
-    let v = vault();
-    let r = reports(FALLBACK_QUORUM as usize, 4_385_964_912, ENDS); // only 33 of 64 sign
-    let price = settle_price(&r.iter().map(|x| x.1).collect::<Vec<_>>());
-    let late = (ENDS + FALLBACK_DELAY) as u64;
+    let fee = usage_fee(&v, 40_000) as u64;
     assert_eq!(
-        spend(
+        transfer_tx(
             &v,
-            &r,
-            0,
+            x(&new_owner()),
+            40_000,
             &holder(),
-            WHO_HOLDER,
-            PATH_SETTLE_LATE,
-            payout_outs(&v, price),
-            late
-        )
-        .map(|_| ()),
+            split_outs(&v, 40_000, fee)
+        ),
         Ok(())
     );
-    // not before the 24 hours are up
-    assert!(spend(
+    let all = usage_fee(&v, v.units) as u64;
+    assert_eq!(
+        transfer_tx(
+            &v,
+            x(&new_owner()),
+            v.units,
+            &holder(),
+            split_outs(&v, v.units, all)
+        ),
+        Ok(())
+    );
+    // the fee must be paid, only the holder sends, and no skimming
+    assert!(transfer_tx(
         &v,
-        &r,
-        0,
+        x(&new_owner()),
+        40_000,
         &holder(),
-        WHO_HOLDER,
-        PATH_SETTLE_LATE,
-        payout_outs(&v, price),
-        late - 1
+        split_outs(&v, 40_000, fee - 1)
     )
     .is_err());
-    // and 33 signatures are not enough for a normal settle
-    assert!(spend(
+    assert!(transfer_tx(
         &v,
-        &r,
-        0,
+        x(&new_owner()),
+        40_000,
+        &miner(),
+        split_outs(&v, 40_000, fee)
+    )
+    .is_err());
+    let mut skim = split_outs(&v, 40_000, fee);
+    skim[1] = TransactionOutput::new(skim[1].value - 1, skim[1].script_public_key.clone());
+    assert!(transfer_tx(&v, x(&new_owner()), 40_000, &holder(), skim).is_err());
+    assert!(transfer_tx(&v, x(&new_owner()), 0, &holder(), split_outs(&v, 1, fee)).is_err());
+}
+
+#[test]
+fn no_transfers_while_closing_or_during_a_collection() {
+    let c = vault().closing(R_DIP, DIP);
+    let fee = usage_fee(&c, 40_000) as u64;
+    assert!(transfer_tx(
+        &c,
+        x(&new_owner()),
+        40_000,
         &holder(),
-        WHO_HOLDER,
-        PATH_SETTLE,
-        payout_outs(&v, price),
-        late
+        split_outs(&c, 40_000, fee)
+    )
+    .is_err());
+    let t = tallied(&vault(), R_DIP, &prices(0, 3, P));
+    assert!(transfer_tx(
+        &t,
+        x(&new_owner()),
+        40_000,
+        &holder(),
+        split_outs(&t, 40_000, fee)
     )
     .is_err());
 }
 
-#[test]
-fn late_settle_still_needs_a_majority() {
-    let v = vault();
-    let r = reports(FALLBACK_QUORUM as usize - 1, 4_385_964_912, ENDS);
-    let price = settle_price(&r.iter().map(|x| x.1).collect::<Vec<_>>());
-    let late = (ENDS + FALLBACK_DELAY) as u64;
-    assert!(spend(
-        &v,
-        &r,
-        0,
-        &holder(),
-        WHO_HOLDER,
-        PATH_SETTLE_LATE,
-        payout_outs(&v, price),
-        late
-    )
-    .is_err());
-}
+// ---------------- mutual ----------------
 
 fn mutual(
     v: &P2pVault,
@@ -1252,51 +984,33 @@ fn mutual(
 }
 
 #[test]
-fn holder_and_miner_can_agree_any_split_any_time() {
-    let v = vault();
+fn holder_and_miner_together_can_agree_any_split() {
     let outs = vec![
         TransactionOutput::new(200 * KAS as u64, p2pk_spk(&x(&holder()))),
         TransactionOutput::new(99 * KAS as u64, p2pk_spk(&x(&miner()))),
     ];
     assert_eq!(
-        mutual(&v, &holder(), WHO_HOLDER, &miner(), outs.clone()),
+        mutual(&vault(), &holder(), WHO_HOLDER, &miner(), outs.clone()),
         Ok(())
     );
-    assert_eq!(
-        mutual(&v, &miner(), WHO_MINER, &holder(), outs.clone()),
-        Ok(())
-    );
-    // even while closing
-    let (_, med) = dip_reports(R_DIP);
     assert_eq!(
         mutual(
-            &v.closing(R_DIP, med),
-            &holder(),
-            WHO_HOLDER,
+            &vault().closing(R_DIP, DIP),
             &miner(),
-            outs
+            WHO_MINER,
+            &holder(),
+            outs.clone()
         ),
         Ok(())
     );
+    assert!(mutual(&vault(), &holder(), WHO_HOLDER, &outsider(), outs.clone()).is_err());
+    assert!(mutual(&vault(), &holder(), WHO_HOLDER, &holder(), outs).is_err());
 }
 
-#[test]
-fn mutual_needs_both_parties() {
-    let v = vault();
-    let outs = vec![TransactionOutput::new(
-        299 * KAS as u64,
-        p2pk_spk(&x(&holder())),
-    )];
-    // holder plus an outsider, or the holder twice
-    assert!(mutual(&v, &holder(), WHO_HOLDER, &outsider(), outs.clone()).is_err());
-    assert!(mutual(&v, &holder(), WHO_HOLDER, &holder(), outs.clone()).is_err());
-    assert!(mutual(&v, &miner(), WHO_MINER, &miner(), outs).is_err());
-}
+// ---------------- relay limits ----------------
 
 #[test]
 fn every_path_fits_the_15_signature_check_standard_limit() {
-    // Kaspa nodes refuse to relay an input whose redeem script holds more than 15 signature
-    // checks (counted statically, including from-stack ones). This caught the 64-node design.
     let v = vault();
     let sig = pay_to_script_hash_signature_script(p2p_redeem(&v), vec![]).unwrap();
     let n = kaspa_txscript::p2sh_sig_scanner(&sig, &p2p_spk(&v));

@@ -1729,6 +1729,7 @@ mod lifecycle_tests {
             holder_key: xonly(&user),
             miner_key: xonly(&miner),
             committee_hash: committee_hash(&committee),
+            ..Default::default()
         };
         let price = 4_385_964_912; // agreed: KAS at $0.0228
         let owed = mwatt_covenant::p2p::owed_at(&vault, price);
@@ -2152,44 +2153,6 @@ mod lifecycle_tests {
 
 use mwatt_covenant::p2p::{self as p2pv, P2pVault};
 
-/// Commit-reveal committee pick. The wallet sends `commit(user_nonce)` first, the miner bot then
-/// reveals its nonce, then the wallet reveals; `mix` of the two picks the vault's nodes, so
-/// neither side can steer which nodes price its vault.
-pub fn commit(nonce: &[u8; 32]) -> [u8; 32] {
-    let h = blake2b_simd::Params::new().hash_length(32).hash(nonce);
-    h.as_bytes().try_into().unwrap()
-}
-pub fn mix(user_nonce: &[u8; 32], miner_nonce: &[u8; 32]) -> [u8; 32] {
-    let mut b = user_nonce.to_vec();
-    b.extend_from_slice(miner_nonce);
-    commit(
-        &blake2b_simd::Params::new()
-            .hash_length(32)
-            .hash(&b)
-            .as_bytes()
-            .try_into()
-            .unwrap(),
-    )
-}
-/// `COMMITTEE` distinct registry indices (out of `registry_len`) from `seed`, in pick order.
-pub fn pick_committee(registry_len: usize, seed: &[u8; 32]) -> Vec<usize> {
-    assert!(registry_len >= mwatt_covenant::p2p::COMMITTEE);
-    let mut out = Vec::new();
-    let mut ctr: u64 = 0;
-    while out.len() < mwatt_covenant::p2p::COMMITTEE {
-        let mut b = seed.to_vec();
-        b.extend_from_slice(&ctr.to_le_bytes());
-        let h = blake2b_simd::Params::new().hash_length(32).hash(&b);
-        let i = (u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap()) % registry_len as u64)
-            as usize;
-        if !out.contains(&i) {
-            out.push(i);
-        }
-        ctr += 1;
-    }
-    out
-}
-
 /// One node's signed price: (committee slot, price in sompi per USD, signature).
 pub type Report = (usize, i64, [u8; 64]);
 
@@ -2325,58 +2288,47 @@ pub fn build_p2p_payout(
     actor: &Keypair,
     vault: &P2pVault,
     vault_utxo: &Utxo,
-    reports: &[Report],
-    keys: &[[u8; 32]],
     finalize: bool,
 ) -> Result<(Transaction, Vec<UtxoEntry>), String> {
     let who = who_of(actor, vault)?;
-    let p: Vec<i64> = reports.iter().map(|r| r.1).collect();
-    let (price, path, lock) = if finalize {
-        // priced fresh by the committee at exactly CR + window
-        if (reports.len() as i64) < p2pv::QUORUM {
+    let n = vault.tally.len() as i64;
+    let (path, lock) = if finalize {
+        let r = vault.close_round + p2pv::CHALLENGE_WINDOW;
+        if vault.tally_round != r || n < p2pv::QUORUM {
             return Err(format!(
-                "only {} node reports; finalize needs {}",
-                reports.len(),
+                "finalize needs {} prices collected for round {r}; the vault has {n}",
                 p2pv::QUORUM
             ));
         }
-        (
-            p2pv::settle_price(&p),
-            p2pv::PATH_FINALIZE,
-            (vault.close_round + p2pv::CHALLENGE_WINDOW) as u64,
-        )
+        (p2pv::PATH_FINALIZE, (r + p2pv::COLLECT_WINDOW) as u64)
     } else {
-        if (reports.len() as i64) < p2pv::FALLBACK_QUORUM {
+        if vault.tally_round != vault.ends_at || n < p2pv::FALLBACK_QUORUM {
             return Err(format!(
-                "only {} node reports; need {} (or {} after 24 h)",
-                reports.len(),
+                "settle needs {} prices collected for the term end (or {} after 24 h); the vault has {n}",
                 p2pv::QUORUM,
                 p2pv::FALLBACK_QUORUM
             ));
         }
-        if (reports.len() as i64) < p2pv::QUORUM {
-            // backstop: fewer than 56 answered, allowed once 24 h have passed since the end
+        if n < p2pv::QUORUM {
             (
-                p2pv::settle_price(&p),
                 p2pv::PATH_SETTLE_LATE,
                 (vault.ends_at + p2pv::FALLBACK_DELAY) as u64,
             )
         } else {
             (
-                p2pv::settle_price(&p),
                 p2pv::PATH_SETTLE,
-                vault.ends_at as u64,
+                (vault.ends_at + p2pv::COLLECT_WINDOW) as u64,
             )
         }
     };
+    let price = vault.tally_price();
     let amt = vault_utxo.1.amount;
     let owed = (p2pv::owed_at(vault, price).max(0) as u64).min(amt);
-    let reports = reports.to_vec();
     build_p2p_spend(
         actor,
         vault,
         vault_utxo,
-        |sig| p2pv::spend_pushes(&reports, keys, 0, sig, who, path),
+        |sig| p2pv::spend_pushes(sig, who, path),
         &[],
         None,
         lock,
@@ -2396,20 +2348,17 @@ pub fn build_p2p_close(
     actor: &Keypair,
     vault: &P2pVault,
     vault_utxo: &Utxo,
-    reports: &[Report],
-    keys: &[[u8; 32]],
-    round: i64,
     coins: &[Utxo],
 ) -> Result<(Transaction, Vec<UtxoEntry>, P2pVault), String> {
     let who = who_of(actor, vault)?;
-    let med = p2pv::settle_price(&reports.iter().map(|r| r.1).collect::<Vec<_>>());
-    let next = vault.closing(round, med);
+    let round = vault.tally_round;
+    let next = vault.closing(round, vault.tally_price());
     let (pay, _) = pick(coins, 200_000_000)?;
     let (tx, e) = build_p2p_spend(
         actor,
         vault,
         vault_utxo,
-        |sig| p2pv::spend_pushes(reports, keys, round, sig, who, p2pv::PATH_CLOSE),
+        |sig| p2pv::spend_pushes(sig, who, p2pv::PATH_CLOSE),
         &pay,
         None,
         round as u64,
@@ -2430,9 +2379,6 @@ pub fn build_p2p_challenge(
     actor: &Keypair,
     vault: &P2pVault,
     vault_utxo: &Utxo,
-    reports: &[Report],
-    keys: &[[u8; 32]],
-    round: i64,
     coins: &[Utxo],
 ) -> Result<(Transaction, Vec<UtxoEntry>, P2pVault), String> {
     let who = who_of(actor, vault)?;
@@ -2442,7 +2388,64 @@ pub fn build_p2p_challenge(
         actor,
         vault,
         vault_utxo,
-        |sig| p2pv::spend_pushes(reports, keys, round, sig, who, p2pv::PATH_CHALLENGE),
+        |sig| p2pv::spend_pushes(sig, who, p2pv::PATH_CHALLENGE),
+        &pay,
+        None,
+        vault.tally_round as u64,
+        |fee, extra| {
+            let mut o = vec![TransactionOutput::new(
+                vault_utxo.1.amount,
+                p2pv::p2p_spk(&next),
+            )];
+            o.extend(change_out(actor, extra, fee));
+            o
+        },
+    )?;
+    Ok((tx, e, next))
+}
+
+/// One collect transaction: add up to 13 of `reports` (registry index, price, signature) for
+/// `round` to the vault's tally, skipping nodes already counted. Anyone can pay for it; `payer`'s
+/// coins cover the fee. Returns the transaction, its entries and the vault after it.
+pub fn build_p2p_collect(
+    payer: &Keypair,
+    vault: &P2pVault,
+    vault_utxo: &Utxo,
+    reports: &[Report],
+    keys: &[[u8; 32]],
+    round: i64,
+    coins: &[Utxo],
+) -> Result<(Transaction, Vec<UtxoEntry>, P2pVault), String> {
+    let base = if round > vault.tally_round {
+        P2pVault {
+            tally_round: round,
+            tally: vec![],
+            ..vault.clone()
+        }
+    } else {
+        vault.clone()
+    };
+    let fresh: Vec<&Report> = reports
+        .iter()
+        .filter(|r| !base.tally.iter().any(|t| t.0 == r.0))
+        .take(p2pv::BATCH)
+        .collect();
+    if fresh.is_empty() {
+        return Err("no new prices to add".into());
+    }
+    let batch: Vec<(usize, i64)> = fresh.iter().map(|r| (r.0, r.1)).collect();
+    let (next, pos) = vault.with_batch(round, &batch);
+    let entries: Vec<(usize, i64, [u8; 64], usize)> = fresh
+        .iter()
+        .zip(pos)
+        .map(|(r, j)| (r.0, r.1, r.2, j))
+        .collect();
+    let (pay, _) = pick(coins, 200_000_000)?;
+    let (tx, e) = build_p2p_spend(
+        payer,
+        vault,
+        vault_utxo,
+        |_| p2pv::collect_pushes(&entries, keys, round),
         &pay,
         None,
         round as u64,
@@ -2451,7 +2454,7 @@ pub fn build_p2p_challenge(
                 vault_utxo.1.amount,
                 p2pv::p2p_spk(&next),
             )];
-            o.extend(change_out(actor, extra, fee));
+            o.extend(change_out(payer, extra, fee));
             o
         },
     )?;
@@ -2823,6 +2826,7 @@ mod p2p_flow_tests {
             holder_key: xonly(&user),
             miner_key: xonly(&miner),
             committee_hash: committee_hash(&keys),
+            ..Default::default()
         };
         let owed = mwatt_covenant::p2p::owed_at(&vault, price);
         let term_fee = owed / 1000 * 2_133 / 1000;
@@ -2878,13 +2882,16 @@ mod p2p_flow_tests {
         .unwrap();
         assert_eq!(verify(&tx, &e), Ok(()));
         let mine = mine.unwrap();
-        // term over: nodes sign the end round; each holder settles their own vault
-        let reports = committee_reports(&w.committee, w.vault.ends_at, w.price, 11);
-        for (v, utxo, who) in [
+        // term over: nodes sign the end round, prices are collected, each holder settles
+        for (i, (v, utxo, who)) in [
             (theirs, at(&tx, 0, None), &w.friend),
             (mine, at(&tx, 1, None), &w.user),
-        ] {
-            let (stx, se) = build_p2p_payout(who, &v, &utxo, &reports, &w.keys, false).unwrap();
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (v, utxo) = gather(&w, &v, &utxo, v.ends_at, w.price, 40, 30 + 10 * i as u8);
+            let (stx, se) = build_p2p_payout(who, &v, &utxo, false).unwrap();
             assert_eq!(verify(&stx, &se), Ok(()));
             assert_eq!(
                 stx.outputs[0].script_public_key,
@@ -2992,94 +2999,109 @@ mod p2p_flow_tests {
         assert!(build_p2p_mutual(&w.user, &w.user, &w.vault, &w.vault_utxo, w.price).is_err());
     }
 
+    /// Collect `n` node prices for `round` into the vault in batches of 13 (each batch verified).
+    fn gather(
+        w: &World,
+        v: &P2pVault,
+        u: &Utxo,
+        round: i64,
+        price: i64,
+        n: usize,
+        seed: u8,
+    ) -> (P2pVault, Utxo) {
+        let reports = committee_reports(&w.committee, round, price, n);
+        let (mut v, mut u, mut k) = (v.clone(), u.clone(), seed);
+        while v.tally_round != round || v.tally.len() < n {
+            let (tx, e, nv) = build_p2p_collect(
+                &w.user,
+                &v,
+                &u,
+                &reports,
+                &w.keys,
+                round,
+                &[coin(&w.user, k, 10)],
+            )
+            .unwrap();
+            assert_eq!(verify(&tx, &e), Ok(()));
+            u = at(&tx, 0, None);
+            v = nv;
+            k += 1;
+        }
+        (v, u)
+    }
+
     #[test]
-    fn committee_pick_is_fair_and_repeatable() {
-        let (u, m) = ([1u8; 32], [2u8; 32]);
-        let a = pick_committee(64, &mix(&u, &m));
-        assert_eq!(a.len(), mwatt_covenant::p2p::COMMITTEE);
-        assert_eq!(a, pick_committee(64, &mix(&u, &m))); // both sides get the same 13
-        let mut d = a.clone();
-        d.sort();
-        d.dedup();
-        assert_eq!(d.len(), a.len()); // no node twice
-        assert_ne!(a, pick_committee(64, &mix(&u, &[3u8; 32]))); // the miner's nonce matters
-        assert_ne!(a, pick_committee(64, &mix(&[4u8; 32], &m))); // and the user's
-        assert_ne!(commit(&u), u);
+    fn whole_registry_in_five_batches_then_settle() {
+        let w = minted();
+        let (v, u) = gather(
+            &w,
+            &w.vault,
+            &w.vault_utxo,
+            w.vault.ends_at,
+            w.price,
+            64,
+            40,
+        );
+        assert_eq!(v.tally.len(), 64);
+        let (tx, e) = build_p2p_payout(&w.miner, &v, &u, false).unwrap();
+        assert_eq!(verify(&tx, &e), Ok(()));
     }
 
     #[test]
     fn bots_fall_back_to_late_settle_when_nodes_strike() {
         let w = minted();
-        // only 9 of 13 nodes answer: the builder uses the 24-hour path with 7+
-        let r = committee_reports(&w.committee, w.vault.ends_at, w.price, 9);
-        let (tx, e) =
-            build_p2p_payout(&w.user, &w.vault, &w.vault_utxo, &r, &w.keys, false).unwrap();
+        // only 25 of 64 nodes answer: the builder uses the 24-hour path (22+)
+        let (v, u) = gather(
+            &w,
+            &w.vault,
+            &w.vault_utxo,
+            w.vault.ends_at,
+            w.price,
+            25,
+            50,
+        );
+        let (tx, e) = build_p2p_payout(&w.user, &v, &u, false).unwrap();
         assert_eq!(
             tx.lock_time,
             (w.vault.ends_at + mwatt_covenant::p2p::FALLBACK_DELAY) as u64
         );
         assert_eq!(verify(&tx, &e), Ok(()));
-        // 6 answer: refused with a clear reason, nothing built
-        let r = committee_reports(&w.committee, w.vault.ends_at, w.price, 6);
-        assert!(build_p2p_payout(&w.user, &w.vault, &w.vault_utxo, &r, &w.keys, false).is_err());
+        // 20 answer: refused with a clear reason, nothing built
+        let (v, u) = gather(
+            &w,
+            &w.vault,
+            &w.vault_utxo,
+            w.vault.ends_at,
+            w.price,
+            20,
+            60,
+        );
+        assert!(build_p2p_payout(&w.user, &v, &u, false).is_err());
     }
 
     #[test]
     fn crash_close_is_challenged_then_closed_for_real_and_paid() {
         let w = minted();
         let dip = w.price * 3; // KAS at a third
-        let r1 = 400_000;
-        let (tx, e, closing) = build_p2p_close(
-            &w.user,
-            &w.vault,
-            &w.vault_utxo,
-            &committee_reports(&w.committee, r1, dip, 11),
-            &w.keys,
-            r1,
-            &[coin(&w.user, 2, 10)],
-        )
-        .unwrap();
+        let r1 = w.vault.opened_at + 600;
+        let (v, u) = gather(&w, &w.vault, &w.vault_utxo, r1, dip, 33, 70);
+        let (tx, e, closing) = build_p2p_close(&w.user, &v, &u, &[coin(&w.user, 80, 10)]).unwrap();
         assert_eq!(verify(&tx, &e), Ok(()));
         // KAS recovers: the miner's bot cancels with a newer round
         let r2 = r1 + 600;
-        let (tx2, e2, open) = build_p2p_challenge(
-            &w.miner,
-            &closing,
-            &at(&tx, 0, None),
-            &committee_reports(&w.committee, r2, w.price, 11),
-            &w.keys,
-            r2,
-            &[coin(&w.miner, 3, 10)],
-        )
-        .unwrap();
+        let (v, u) = gather(&w, &closing, &at(&tx, 0, None), r2, w.price, 33, 90);
+        let (tx2, e2, open) =
+            build_p2p_challenge(&w.miner, &v, &u, &[coin(&w.miner, 100, 10)]).unwrap();
         assert_eq!(verify(&tx2, &e2), Ok(()));
-        // a second, real crash; nobody challenges; after the window it pays out
-        let r3 = r2 + 6_000;
-        let (tx3, e3, closing2) = build_p2p_close(
-            &w.user,
-            &open,
-            &at(&tx2, 0, None),
-            &committee_reports(&w.committee, r3, dip, 11),
-            &w.keys,
-            r3,
-            &[coin(&w.user, 4, 10)],
-        )
-        .unwrap();
+        // a second, real crash; nobody challenges; after the window it pays out at a fresh tally
+        let r3 = r2 + 600;
+        let (v, u) = gather(&w, &open, &at(&tx2, 0, None), r3, dip, 33, 110);
+        let (tx3, e3, closing2) =
+            build_p2p_close(&w.user, &v, &u, &[coin(&w.user, 120, 10)]).unwrap();
         assert_eq!(verify(&tx3, &e3), Ok(()));
-        let (tx4, e4) = build_p2p_payout(
-            &w.miner,
-            &closing2,
-            &at(&tx3, 0, None),
-            &committee_reports(
-                &w.committee,
-                r3 + mwatt_covenant::p2p::CHALLENGE_WINDOW,
-                dip,
-                56,
-            ),
-            &w.keys,
-            true,
-        )
-        .unwrap();
+        let fin = r3 + mwatt_covenant::p2p::CHALLENGE_WINDOW;
+        let (v, u) = gather(&w, &closing2, &at(&tx3, 0, None), fin, dip, 40, 130);
+        let (tx4, e4) = build_p2p_payout(&w.miner, &v, &u, true).unwrap();
         assert_eq!(verify(&tx4, &e4), Ok(()));
     }
 }

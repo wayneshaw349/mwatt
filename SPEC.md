@@ -452,6 +452,18 @@ the committee hash. Capture needs 6 liars in one vault's 13; with random picks, 
 registry lies a given vault has a 0.09% chance of that (20%: 3%). Upgrade path: a threshold
 signature from 64+ nodes (one check on chain).
 
+Batch collection (replaces the 13-node committees the same day): every registered node counts.
+The vault stores a **tally** in its own header: the round, a sorted list of up to 64 prices and a
+flag per registry node. Path 7 **collect** adds up to 13 signed prices per transaction (13
+signature checks + holder/miner + mutual = 15, the relay limit), so the whole registry fits in 5
+batches. Anyone may add a batch (reports are node-signed; the adder pays about 0.04 KAS), both
+bots add everything they can fetch, and settle and finalize wait a 10-minute collection window,
+so no settler can pick a friendly subset: the price is the median of every node that signed.
+Quorum 33 of 64 (22 after 24 h). A newer round resets the tally, an older one is refused; close,
+challenge and finalize read the tally too, and finalize needs a fresh full tally for exactly
+CR + 10 min. Capturing a vault now takes a majority of the whole registry. Costs: collect 0.041
+KAS per batch, settle 0.028 KAS; all 64 nodes about 0.23 KAS per vault.
+
 Build list: (1) peer-to-peer mint flow (miner co-signs through the offer's miner path; bot and
 CLI), (2) stake registry, (3) settlement from 48-of-64 node signatures with the trimmed mean,
 (4) challenge-window early close, with early close, challenge and settlement limited to the

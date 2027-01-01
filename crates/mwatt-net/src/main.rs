@@ -333,18 +333,6 @@ fn load_committee() -> Vec<Keypair> {
     v
 }
 
-/// This folder's vault committee: the 13 registry nodes picked at mint (as registry indices).
-fn vault_members() -> Vec<usize> {
-    need("p2p_members")
-        .split(',')
-        .map(|x| x.parse().unwrap_or_else(|_| die("state file is damaged")))
-        .collect()
-}
-fn vault_committee() -> Vec<Keypair> {
-    let reg = load_committee();
-    vault_members().iter().map(|&i| reg[i]).collect()
-}
-
 fn kas_price(o: &Opts, i: usize, usage: &str) -> i64 {
     let usd = f64_arg(o, i, usage);
     if usd <= 0.0 {
@@ -354,6 +342,12 @@ fn kas_price(o: &Opts, i: usize, usage: &str) -> i64 {
 }
 
 fn save_p2p(v: &mwatt_covenant::p2p::P2pVault, tx: kaspa_hashes::Hash, index: u32, kas: u64) {
+    let tally = v
+        .tally
+        .iter()
+        .map(|(i, p)| format!("{i}:{p}"))
+        .collect::<Vec<_>>()
+        .join(",");
     state_set(&[
         ("p2p_tx", hex::encode(tx.as_bytes())),
         ("p2p_index", index.to_string()),
@@ -369,6 +363,8 @@ fn save_p2p(v: &mwatt_covenant::p2p::P2pVault, tx: kaspa_hashes::Hash, index: u3
         ("p2p_holder", hex::encode(v.holder_key)),
         ("p2p_miner", hex::encode(v.miner_key)),
         ("p2p_committee", hex::encode(v.committee_hash)),
+        ("p2p_tr", v.tally_round.to_string()),
+        ("p2p_tally", tally),
     ]);
 }
 
@@ -387,6 +383,20 @@ fn load_p2p() -> (mwatt_covenant::p2p::P2pVault, cov::Utxo) {
     if state_get("p2p_tx").is_none_or(|t| t.is_empty()) {
         die("no peer-to-peer vault here - run `mwatt-net p2p-mint` first");
     }
+    let tally = state_get("p2p_tally")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|x| !x.is_empty())
+        .map(|x| {
+            let (i, p) = x
+                .split_once(':')
+                .unwrap_or_else(|| die("state file is damaged"));
+            (
+                i.parse().unwrap_or_else(|_| die("state file is damaged")),
+                p.parse().unwrap_or_else(|_| die("state file is damaged")),
+            )
+        })
+        .collect();
     let v = mwatt_covenant::p2p::P2pVault {
         units: num("p2p_units"),
         kwh_micro_usd: num("p2p_kwh"),
@@ -399,6 +409,10 @@ fn load_p2p() -> (mwatt_covenant::p2p::P2pVault, cov::Utxo) {
         holder_key: k32("p2p_holder"),
         miner_key: k32("p2p_miner"),
         committee_hash: k32("p2p_committee"),
+        tally_round: state_get("p2p_tr")
+            .and_then(|x| x.parse().ok())
+            .unwrap_or(0),
+        tally,
     };
     let u = (
         TransactionOutpoint::new(hash_of(&need("p2p_tx")), num("p2p_index") as u32),
@@ -413,7 +427,57 @@ fn load_p2p() -> (mwatt_covenant::p2p::P2pVault, cov::Utxo) {
     (v, u)
 }
 
-/// One bot action on this folder's vault: build, submit, update the state file.
+/// Wait (up to 30 s) until the node lists an output of `id` at `a`, so the next transaction can
+/// spend the change without racing the node.
+async fn wait_for(c: &KaspaRpcClient, a: &Address, id: kaspa_hashes::Hash) {
+    for _ in 0..15 {
+        if utxos_of(c, a)
+            .await
+            .iter()
+            .any(|u| u.0.transaction_id == id)
+        {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+/// Add every available price for `round` to this folder's vault, 13 per transaction.
+/// Returns how many the vault holds for that round afterwards.
+async fn collect_round(
+    c: &KaspaRpcClient,
+    k: &Keypair,
+    keys: &[[u8; 32]],
+    reports: &[cov::Report],
+    round: i64,
+) -> Result<usize, String> {
+    loop {
+        let (v, u) = load_p2p();
+        let base_n = if v.tally_round == round {
+            v.tally.len()
+        } else {
+            0
+        };
+        let coins = utxos_of(c, &address_of(k)).await;
+        let (tx, _, next) = match cov::build_p2p_collect(k, &v, &u, reports, keys, round, &coins) {
+            Ok(x) => x,
+            Err(_) => return Ok(base_n), // nothing new to add
+        };
+        let id = c
+            .submit_transaction(RpcTransaction::from(&tx), false)
+            .await
+            .map_err(|e| format!("node refused a collect: {e}"))?;
+        save_p2p(&next, id, 0, tx.outputs[0].value);
+        println!(
+            "collected {} prices for round {round} - tx {id}",
+            next.tally.len()
+        );
+        wait_for(c, &address_of(k), id).await;
+    }
+}
+
+/// One bot action on this folder's vault: collect the round's prices if needed, then act when
+/// the covenant allows it.
 async fn p2p_act(
     c: &KaspaRpcClient,
     k: &Keypair,
@@ -422,25 +486,44 @@ async fn p2p_act(
     keys: &[[u8; 32]],
 ) -> Result<String, String> {
     use bots::Action::*;
+    use mwatt_covenant::p2p as p2pv;
+    let (v0, _) = load_p2p();
+    let round = match act {
+        Wait => return Ok(String::new()),
+        Settle => v0.ends_at,
+        Close(r) | Challenge(r) => r,
+        Finalize => v0.close_round + p2pv::CHALLENGE_WINDOW,
+    };
+    let n = collect_round(c, k, keys, reports, round).await?;
+    let now = daa_now(c).await;
     let (v, u) = load_p2p();
     let coins = utxos_of(c, &address_of(k)).await;
     let (tx, next, what) = match act {
-        Wait => return Ok(String::new()),
         Settle => {
-            let (tx, _) = cov::build_p2p_payout(k, &v, &u, reports, keys, false)?;
-            (tx, None, "settled")
+            let open_at = v.ends_at + p2pv::COLLECT_WINDOW;
+            if now < open_at {
+                return Err(format!(
+                    "{n} prices in; settle opens at DAA {open_at} (collection window)"
+                ));
+            }
+            let (tx, _) = cov::build_p2p_payout(k, &v, &u, false)?;
+            (tx, None, "settled at the median of every node that signed")
         }
-        Close(r) => {
-            let (tx, _, n) = cov::build_p2p_close(k, &v, &u, reports, keys, r, &coins)?;
+        Close(_) => {
+            let (tx, _, n) = cov::build_p2p_close(k, &v, &u, &coins)?;
             (tx, Some(n), "early close started")
         }
-        Challenge(r) => {
-            let (tx, _, n) = cov::build_p2p_challenge(k, &v, &u, reports, keys, r, &coins)?;
+        Challenge(_) => {
+            let (tx, _, n) = cov::build_p2p_challenge(k, &v, &u, &coins)?;
             (tx, Some(n), "close challenged")
         }
-        Finalize => {
-            let (tx, _) = cov::build_p2p_payout(k, &v, &u, reports, keys, true)?;
-            (tx, None, "paid out at the committee price after the window")
+        _ => {
+            let open_at = round + p2pv::COLLECT_WINDOW;
+            if now < open_at {
+                return Err(format!("{n} prices in; finalize opens at DAA {open_at}"));
+            }
+            let (tx, _) = cov::build_p2p_payout(k, &v, &u, true)?;
+            (tx, None, "paid out at a fresh full tally after the window")
         }
     };
     let id = c
@@ -465,36 +548,31 @@ async fn market_price(o: &Opts) -> Option<f64> {
     bots::exchange_median(&got.iter().map(|x| x.1).collect::<Vec<_>>())
 }
 
-/// Committee reports for `round`: from the node list, or (`--local`, testnet) all 64 signed here.
+/// Node reports for `round`: from the node list, or (`--local`, testnet) all 64 signed here.
 async fn round_reports(o: &Opts, keys: &[[u8; 32]], round: i64) -> Vec<cov::Report> {
     if o.local {
         let Some(px) = market_price(o).await else {
             return vec![];
         };
-        return cov::committee_reports(
-            &vault_committee(),
-            round,
-            bots::sompi_per_usd(px),
-            mwatt_covenant::p2p::COMMITTEE,
-        );
+        return cov::committee_reports(&load_committee(), round, bots::sompi_per_usd(px), REGISTRY);
     }
     let nodes = fs::read_to_string(&o.nodes).unwrap_or_default();
     let keys = keys.to_vec();
-    let members = vault_members();
+    let members: Vec<usize> = (0..REGISTRY).collect();
     tokio::task::spawn_blocking(move || bots::fetch_reports(&nodes, &members, &keys, round))
         .await
         .unwrap_or_default()
 }
 
+/// The registry's 64 keys: from the testnet registry file, or a public node list
+/// (`<index> <url> <xonly hex>` per line).
 fn committee_keys(o: &Opts) -> Vec<[u8; 32]> {
-    let members = vault_members();
     if o.local || Path::new(COMMITTEE_FILE).exists() {
-        return vault_committee().iter().map(cov::xonly).collect();
+        return load_committee().iter().map(cov::xonly).collect();
     }
-    // public registry list: `<index> <url> <xonly hex>` per line
     let t = fs::read_to_string(&o.nodes)
         .unwrap_or_else(|_| die("no node list - pass --nodes <file> or --local"));
-    let mut reg = std::collections::HashMap::new();
+    let mut keys = vec![[0u8; 32]; REGISTRY];
     for l in t.lines() {
         let f: Vec<&str> = l.split_whitespace().collect();
         if let (Some(i), Some(h)) = (f.first().and_then(|x| x.parse::<usize>().ok()), f.get(2)) {
@@ -502,17 +580,13 @@ fn committee_keys(o: &Opts) -> Vec<[u8; 32]> {
                 .ok()
                 .and_then(|b| <[u8; 32]>::try_from(b).ok())
             {
-                reg.insert(i, k);
+                if i < REGISTRY {
+                    keys[i] = k;
+                }
             }
         }
     }
-    members
-        .iter()
-        .map(|i| {
-            *reg.get(i)
-                .unwrap_or_else(|| die("a committee node is missing from the node list"))
-        })
-        .collect()
+    keys
 }
 
 async fn bot_loop(o: &Opts, role: bots::Role) {
@@ -554,21 +628,12 @@ async fn bot_loop(o: &Opts, role: bots::Role) {
         }
         let act = bots::decide(&v, u.1.amount, now, last, role);
         if act != bots::Action::Wait {
-            let reports = match act {
-                bots::Action::Settle => round_reports(o, &keys, v.ends_at).await,
-                bots::Action::Close(r) | bots::Action::Challenge(r) => {
-                    round_reports(o, &keys, r).await
-                }
-                bots::Action::Finalize => {
-                    round_reports(
-                        o,
-                        &keys,
-                        v.close_round + mwatt_covenant::p2p::CHALLENGE_WINDOW,
-                    )
-                    .await
-                }
-                _ => vec![],
+            let r = match act {
+                bots::Action::Settle => v.ends_at,
+                bots::Action::Close(r) | bots::Action::Challenge(r) => r,
+                _ => v.close_round + mwatt_covenant::p2p::CHALLENGE_WINDOW,
             };
+            let reports = round_reports(o, &keys, r).await;
             match p2p_act(&c, &k, act, &reports, &keys).await {
                 Ok(m) => println!("{m}"),
                 Err(e) => println!("{act:?} not done yet: {e}"),
@@ -684,6 +749,7 @@ fn vault_from(f: &[&str]) -> mwatt_covenant::p2p::P2pVault {
         holder_key: k(8),
         miner_key: k(9),
         committee_hash: k(10),
+        ..Default::default()
     }
 }
 
@@ -1956,18 +2022,8 @@ async fn main() {
             }
             let k = load_key();
             let keys: Vec<[u8; 32]> = load_oracles().iter().map(cov::xonly).collect();
-            // pick the vault's 13 nodes: the wallet commits to a nonce, the miner bot reveals its
-            // own, the wallet reveals; the mix picks from the registry (testnet: you are both)
-            let mut rng = secp256k1::rand::thread_rng();
-            let user_nonce: [u8; 32] = secp256k1::rand::Rng::gen(&mut rng);
-            let sent_commit = cov::commit(&user_nonce);
-            let miner_nonce: [u8; 32] = secp256k1::rand::Rng::gen(&mut rng);
-            if cov::commit(&user_nonce) != sent_commit {
-                die("the wallet's reveal does not match its commitment - nothing minted");
-            }
-            let members = cov::pick_committee(REGISTRY, &cov::mix(&user_nonce, &miner_nonce));
-            let reg = load_committee();
-            let committee: Vec<[u8; 32]> = members.iter().map(|&i| cov::xonly(&reg[i])).collect();
+            // every registered node counts: the vault stores the registry's fingerprint
+            let committee: Vec<[u8; 32]> = load_committee().iter().map(cov::xonly).collect();
             // the offer's template must match the one it was created with (it names the beacon)
             let bid = load_beacon().0;
             let t = cov::offer_template(&k, &keys, bid.as_bytes());
@@ -2016,6 +2072,7 @@ async fn main() {
                 holder_key: cov::xonly(&k),
                 miner_key: cov::xonly(&k),
                 committee_hash: mwatt_covenant::p2p::committee_hash(&committee),
+                ..Default::default()
             };
             let owed = mwatt_covenant::p2p::owed_at(&v, price);
             let term_fee = owed / 1000 * quote / 1000;
@@ -2030,13 +2087,7 @@ async fn main() {
                 .unwrap_or_else(|e| die(&format!("node refused: {e}")));
             let nb = tx.outputs.len() - 1;
             save_p2p(&v, id, 0, plan.vault_kas as u64);
-            let mlist = members
-                .iter()
-                .map(|i| i.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
             state_set(&[
-                ("p2p_members", mlist.clone()),
                 ("offer_tx", hex::encode(id.as_bytes())),
                 ("offer_index", "1".into()),
                 ("offer_kas", tx.outputs[1].value.to_string()),
@@ -2045,7 +2096,7 @@ async fn main() {
                 ("nodebox_kas", tx.outputs[nb].value.to_string()),
             ]);
             println!(
-                "committee: registry nodes {mlist}\nminted {mwatt} M-watt peer to peer at KAS ${:.5} (miner bot agreed): owed {:.4} KAS, miner locked {:.4}, vault {:.4} KAS, term ends at DAA {ends} - tx {id}",
+                "minted {mwatt} M-watt peer to peer at KAS ${:.5} (miner bot agreed): owed {:.4} KAS, miner locked {:.4}, vault {:.4} KAS, term ends at DAA {ends} - tx {id}",
                 1e8 / price as f64,
                 plan.owed as f64 / 1e8,
                 plan.miner_lock as f64 / 1e8,
@@ -2126,6 +2177,9 @@ async fn main() {
             if units <= 0 || units > v.units {
                 die("sell between 0 and all of your vault's M-watt");
             }
+            if v.tally_round != 0 || v.state != mwatt_covenant::p2p::STATE_OPEN {
+                die("this vault is settling or closing - it can't be sold now");
+            }
             let line = format!(
                 "{} {} {} {units} {price} {}\n",
                 hex::encode(u.0.transaction_id.as_bytes()),
@@ -2150,7 +2204,7 @@ async fn main() {
             let t = fs::read_to_string(o.args.get(1).map(String::as_str).unwrap_or(OFFER_FILE))
                 .unwrap_or_else(|_| die("p2p-buy <offer file>"));
             let f: Vec<&str> = t.split_whitespace().collect();
-            if f.len() != 17 {
+            if f.len() != 16 {
                 die("offer file is damaged");
             }
             let n = |i: usize| {
@@ -2267,81 +2321,34 @@ async fn main() {
             );
         }
         Some("p2p-settle") | Some("p2p-close") | Some("p2p-challenge") | Some("p2p-finalize") => {
+            // testnet: you run the whole registry, so all 64 nodes sign here at the price you give;
+            // the prices are collected into the vault 13 per transaction, then the step runs
             let cmd = o.args[0].clone();
             let usage = "p2p-settle|p2p-close|p2p-challenge|p2p-finalize <kas_usd>";
+            let price = kas_price(&o, 1, usage);
             let k = load_key();
-            let (v, u) = load_p2p();
-            let committee = vault_committee();
-            let keys: Vec<[u8; 32]> = committee.iter().map(cov::xonly).collect();
+            let (v, _) = load_p2p();
+            let reg = load_committee();
+            let keys: Vec<[u8; 32]> = reg.iter().map(cov::xonly).collect();
             let c = connect(&o).await;
             let now = daa_now(&c).await;
-            let round = now / ROUND_DAA * ROUND_DAA;
-            let coins = utxos_of(&c, &address_of(&k)).await;
-            let (tx, next, what) = match cmd.as_str() {
-                "p2p-settle" => {
-                    if now < v.ends_at {
-                        die(&format!("the term ends at DAA {}; now {now}", v.ends_at));
-                    }
-                    let r = cov::committee_reports(
-                        &committee,
-                        v.ends_at,
-                        kas_price(&o, 1, usage),
-                        mwatt_covenant::p2p::QUORUM as usize,
-                    );
-                    let (tx, _) = cov::build_p2p_payout(&k, &v, &u, &r, &keys, false)
-                        .unwrap_or_else(|e| die(&e));
-                    (tx, None, "settled at the committee median")
-                }
-                "p2p-close" => {
-                    let r = cov::committee_reports(
-                        &committee,
-                        round,
-                        kas_price(&o, 1, usage),
-                        mwatt_covenant::p2p::QUORUM as usize,
-                    );
-                    let (tx, _, n) = cov::build_p2p_close(&k, &v, &u, &r, &keys, round, &coins)
-                        .unwrap_or_else(|e| die(&e));
-                    (
-                        tx,
-                        Some(n),
-                        "early close started (10-minute challenge window)",
-                    )
-                }
-                "p2p-challenge" => {
-                    let r = cov::committee_reports(
-                        &committee,
-                        round,
-                        kas_price(&o, 1, usage),
-                        mwatt_covenant::p2p::QUORUM as usize,
-                    );
-                    let (tx, _, n) = cov::build_p2p_challenge(&k, &v, &u, &r, &keys, round, &coins)
-                        .unwrap_or_else(|e| die(&e));
-                    (tx, Some(n), "close cancelled with a newer round")
-                }
-                _ => {
-                    if now < v.close_round + mwatt_covenant::p2p::CHALLENGE_WINDOW {
-                        die("the challenge window is still open");
-                    }
-                    let r = cov::committee_reports(
-                        &committee,
-                        v.close_round + mwatt_covenant::p2p::CHALLENGE_WINDOW,
-                        kas_price(&o, 1, usage),
-                        mwatt_covenant::p2p::QUORUM as usize,
-                    );
-                    let (tx, _) = cov::build_p2p_payout(&k, &v, &u, &r, &keys, true)
-                        .unwrap_or_else(|e| die(&e));
-                    (tx, None, "paid out at the committee price after the window")
-                }
+            let round = now / ROUND_DAA * ROUND_DAA - ROUND_DAA;
+            let act = match cmd.as_str() {
+                "p2p-settle" => bots::Action::Settle,
+                "p2p-close" => bots::Action::Close(round),
+                "p2p-challenge" => bots::Action::Challenge(round),
+                _ => bots::Action::Finalize,
             };
-            let id = c
-                .submit_transaction(RpcTransaction::from(&tx), false)
-                .await
-                .unwrap_or_else(|e| die(&format!("node refused: {e}")));
-            match next {
-                Some(n) => save_p2p(&n, id, 0, tx.outputs[0].value),
-                None => state_set(&[("p2p_tx", String::new())]),
+            let r = match act {
+                bots::Action::Settle => v.ends_at,
+                bots::Action::Close(r) | bots::Action::Challenge(r) => r,
+                _ => v.close_round + mwatt_covenant::p2p::CHALLENGE_WINDOW,
+            };
+            let reports = cov::committee_reports(&reg, r, price, REGISTRY);
+            match p2p_act(&c, &k, act, &reports, &keys).await {
+                Ok(m) => println!("{m}"),
+                Err(e) => die(&e),
             }
-            println!("{what} - tx {id}");
         }
         Some("budgets") => {
             println!("Compute budget declared per covenant input = 2 + 10 x signatures checked");

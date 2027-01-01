@@ -324,6 +324,7 @@ mod tests {
             holder_key: xonly(&key(0)),
             miner_key: xonly(&key(1)),
             committee_hash: [0; 32],
+            ..Default::default()
         }
     }
     const P: i64 = 4_000_000_000; // $0.025 a KAS
