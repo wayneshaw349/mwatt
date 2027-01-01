@@ -710,6 +710,142 @@ pub fn build_offer_move(
     })
 }
 
+/// What a peer-to-peer mint locks and pays, at the price both sides agreed.
+#[derive(Clone, Debug)]
+pub struct P2pMintPlan {
+    pub owed: i64,
+    pub miner_lock: i64,
+    pub node_part: i64,
+    pub vault_kas: i64,
+}
+
+pub fn plan_p2p_mint(v: &mwatt_covenant::p2p::P2pVault, price: i64, term_fee: i64) -> P2pMintPlan {
+    let owed = mwatt_covenant::p2p::owed_at(v, price);
+    let miner_lock = owed / 2;
+    let node_part = mwatt_covenant::nodebox::node_share(term_fee);
+    P2pMintPlan {
+        owed,
+        miner_lock,
+        node_part,
+        vault_kas: owed + miner_lock + term_fee - node_part,
+    }
+}
+
+/// **Peer-to-peer mint**: the user and the miner both sign one transaction at the price they
+/// agreed. Inputs: the user's coins (user signs), then the miner's offer (miner signs through the
+/// offer's miner path), then the node fee box (deposit path, last). Outputs: 0 the P2P vault (owed
+/// + half again + the miner's 92% of the term fee), 1 the offer's continuation, 2 the user's change
+/// (if any), last the node fee box with the nodes' 8% added. Each side checks the outputs before
+/// signing; nothing here reads a shared price.
+#[allow(clippy::too_many_arguments)]
+pub fn build_p2p_mint(
+    user: &Keypair,
+    user_coins: &[Utxo],
+    miner: &Keypair,
+    offer: &Utxo,
+    offer_terms: &MultiVaultTerms,
+    quote_ppm: i64,
+    vault: &mwatt_covenant::p2p::P2pVault,
+    price: i64,
+    term_fee: i64,
+    node_box: &Utxo,
+) -> Result<(Transaction, Vec<UtxoEntry>, P2pMintPlan), String> {
+    let plan = plan_p2p_mint(vault, price, term_fee);
+    if offer.1.amount < plan.miner_lock as u64 + 1 {
+        return Err("the offer can't cover half the owed value".into());
+    }
+    let user_pays = (plan.owed + term_fee) as u64;
+    let redeem =
+        mwatt_covenant::offer::offer_redeem(quote_ppm, &xonly(miner), offer_terms, redeem_len());
+    let nb_sig = pay_to_script_hash_signature_script(
+        mwatt_covenant::nodebox::nodebox_redeem(
+            &offer_terms.oracle_keys,
+            offer_terms.oracle_threshold,
+        ),
+        mwatt_covenant::nodebox::deposit_pushes(),
+    )
+    .unwrap();
+    let (tx, entries) = with_fee(|fee| {
+        let (coins, total) = pick(user_coins, user_pays + fee)?;
+        let mut inputs: Vec<TransactionInput> = coins
+            .iter()
+            .map(|c| {
+                TransactionInput::new_with_compute_budget(
+                    c.0,
+                    vec![],
+                    0,
+                    exec::budget(&p2pk_placeholder()),
+                )
+            })
+            .collect();
+        let placeholder = pay_to_script_hash_signature_script(
+            redeem.clone(),
+            mwatt_covenant::offer::miner_pushes(&[0u8; 65]),
+        )
+        .unwrap();
+        inputs.push(TransactionInput::new_with_compute_budget(
+            offer.0,
+            vec![],
+            0,
+            exec::budget(&placeholder),
+        ));
+        inputs.push(TransactionInput::new_with_compute_budget(
+            node_box.0,
+            nb_sig.clone(),
+            0,
+            exec::budget(&nb_sig),
+        ));
+        let mut outputs = vec![
+            TransactionOutput::new(plan.vault_kas as u64, mwatt_covenant::p2p::p2p_spk(vault)),
+            TransactionOutput::new(
+                offer.1.amount - plan.miner_lock as u64,
+                offer.1.script_public_key.clone(),
+            ),
+        ];
+        let change = total - user_pays - fee;
+        if change > 0 {
+            outputs.push(TransactionOutput::new(
+                change,
+                pay_to_address_script(&address_of(user)),
+            ));
+        }
+        outputs.push(TransactionOutput::new(
+            node_box.1.amount + plan.node_part as u64,
+            node_box.1.script_public_key.clone(),
+        ));
+        let tx = Transaction::new(
+            TX_VERSION_TOCCATA,
+            inputs,
+            outputs,
+            0,
+            SUBNETWORK_ID_NATIVE,
+            0,
+            vec![],
+        );
+        let mut entries: Vec<UtxoEntry> = coins.iter().map(|c| c.1.clone()).collect();
+        entries.push(offer.1.clone());
+        entries.push(node_box.1.clone());
+        let mut mtx = MutableTransaction::with_entries(tx, entries.clone());
+        let n = coins.len();
+        sign_p2pk(&mut mtx, user, &(0..n).collect::<Vec<_>>());
+        let reused = SigHashReusedValuesUnsync::new();
+        let h = calc_schnorr_signature_hash(&mtx.as_verifiable(), n, SIG_HASH_ALL, &reused);
+        let mut sig = Secp256k1::new()
+            .sign_schnorr_no_aux_rand(&Message::from_digest(h.as_bytes()), miner)
+            .serialize()
+            .to_vec();
+        sig.push(SIG_HASH_ALL.to_u8());
+        mtx.tx.inputs[n].signature_script = pay_to_script_hash_signature_script(
+            redeem.clone(),
+            mwatt_covenant::offer::miner_pushes(&sig),
+        )
+        .unwrap();
+        mtx.tx.finalize();
+        Ok((mtx.tx, entries))
+    })?;
+    Ok((tx, entries, plan))
+}
+
 /// Plan a mint against an offer at the beacon price `p` (sompi per USD) and DAA `d`. The fee is
 /// the miner's quote, lifted to `floor_ppm` (the formula minimum) if below it.
 #[allow(clippy::too_many_arguments)]
@@ -1553,6 +1689,94 @@ mod lifecycle_tests {
                 None,
             ),
         )
+    }
+
+    #[test]
+    fn user_and_miner_mint_peer_to_peer_at_their_agreed_price() {
+        use mwatt_covenant::p2p::{committee_hash, P2pVault, STATE_OPEN};
+        let miner = key(7);
+        let user = key(8);
+        let coin = |k: &Keypair, n: u8, kas: u64| {
+            (
+                TransactionOutpoint::new(Hash::from_bytes([n; 32]), 0),
+                UtxoEntry::new(
+                    kas * KAS,
+                    pay_to_address_script(&address_of(k)),
+                    5,
+                    false,
+                    None,
+                ),
+            )
+        };
+        let oracles: Vec<[u8; 32]> = (1..=5).map(|i| xonly(&key(40 + i))).collect();
+        let t = offer_template(&miner, &oracles, [9u8; 32]);
+        let offer = (
+            TransactionOutpoint::new(Hash::from_bytes([3; 32]), 0),
+            UtxoEntry::new(500 * KAS, offer_spk_of(&miner, 2_133, &t), 5, false, None),
+        );
+        let committee: Vec<[u8; 32]> = (0..64).map(|i| xonly(&key(100 + i as u8))).collect();
+        let vault = P2pVault {
+            value_micro_usd: 4_500_000,
+            ends_at: 900_000,
+            opened_at: 36_000,
+            state: STATE_OPEN,
+            close_round: 0,
+            close_price: 0,
+            holder_key: xonly(&user),
+            miner_key: xonly(&miner),
+            committee_hash: committee_hash(&committee),
+        };
+        let price = 4_385_964_912; // agreed: KAS at $0.0228
+        let owed = mwatt_covenant::p2p::owed_at(&vault, price);
+        let term_fee = owed / 1000 * 2_133 / 1000;
+        let node_box = (
+            TransactionOutpoint::new(Hash::from_bytes([4; 32]), 0),
+            UtxoEntry::new(
+                2 * KAS,
+                mwatt_covenant::nodebox::nodebox_spk(&oracles, 3),
+                5,
+                false,
+                None,
+            ),
+        );
+        let (tx, entries, plan) = build_p2p_mint(
+            &user,
+            &[coin(&user, 1, 1_000)],
+            &miner,
+            &offer,
+            &t,
+            2_133,
+            &vault,
+            price,
+            term_fee,
+            &node_box,
+        )
+        .unwrap();
+        assert_eq!(verify(&tx, &entries), Ok(()));
+        assert_eq!(
+            tx.outputs[0].value as i64,
+            owed + owed / 2 + term_fee - plan.node_part
+        );
+        assert_eq!(tx.outputs[1].value, 500 * KAS - plan.miner_lock as u64);
+        assert_eq!(
+            tx.outputs.last().unwrap().value,
+            2 * KAS + plan.node_part as u64
+        );
+        // Without the miner's own signature the offer can't be used.
+        let (tx2, entries2, _) = build_p2p_mint(
+            &user,
+            &[coin(&user, 1, 1_000)],
+            &user,
+            &offer,
+            &t,
+            2_133,
+            &vault,
+            price,
+            term_fee,
+            &node_box,
+        )
+        .unwrap();
+        assert!(verify(&tx2, &entries2).is_err());
     }
 
     #[test]

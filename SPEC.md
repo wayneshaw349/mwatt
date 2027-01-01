@@ -396,6 +396,13 @@ above 110%: the vault reopens), 3 finalize (after CLTV(r + 10 min): pay at the s
 the holder or the miner may spend. Measured mass: settle/close/challenge with 48 prices about
 68,000; finalize about 49,000 (all under 100,000).
 
+Built: **peer-to-peer mint** (`mwatt-net::cov::build_p2p_mint`, lifecycle test): the user's coins
+(user signs), the miner's offer (miner signs through its miner path) and the node fee box (deposit)
+in one transaction at the agreed price; outputs the P2P vault (owed + half again + the miner's 92%
+of the term fee), the offer's continuation, change and the fee box plus the nodes' 8%. Without the
+miner's signature the offer can't be used. Note: the P2P vault pays one holder key, so M-watt made
+this way isn't transferable yet (joining it to the token covenant is future work).
+
 Build list: (1) peer-to-peer mint flow (miner co-signs through the offer's miner path; bot and
 CLI), (2) stake registry, (3) settlement from 48-of-64 node signatures with the trimmed mean,
 (4) challenge-window early close, with early close, challenge and settlement limited to the
