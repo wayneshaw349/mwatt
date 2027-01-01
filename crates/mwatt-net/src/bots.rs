@@ -258,7 +258,14 @@ pub fn fetch_exchanges() -> Vec<(&'static str, f64)> {
     EXCHANGES
         .iter()
         .filter_map(|(name, url, path)| {
-            let body = agent.get(url).call().ok()?.into_string().ok()?;
+            let mut req = agent.get(url);
+            // optional free CoinGecko demo key, read from the environment (never typed into chat)
+            if *name == "coingecko" {
+                if let Ok(k) = std::env::var("COINGECKO_API_KEY") {
+                    req = req.set("x-cg-demo-api-key", &k);
+                }
+            }
+            let body = req.call().ok()?.into_string().ok()?;
             Some((*name, read_price(&body, path)?))
         })
         .collect()
@@ -423,6 +430,10 @@ mod tests {
         assert_eq!(
             read_price(r#"{"data":[{"lastPr":0.025}]}"#, &["data", "0", "lastPr"]),
             Some(0.025)
+        );
+        assert_eq!(
+            read_price(r#"{"kaspa":{"usd":0.02512}}"#, &["kaspa", "usd"]),
+            Some(0.02512)
         );
         assert_eq!(read_price(r#"{"error":"x"}"#, &["price"]), None);
     }
