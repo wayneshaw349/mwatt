@@ -359,8 +359,19 @@ Costs (KAS $0.03; 100 sompi/gram + 10%; one signature check ~1,000 mass):
 
 One transaction fits roughly 90 signature checks, so a settlement checks one round (48 of 64).
 
-Status: round collector (11i) built; the peer-to-peer mint, registry, signature settlement with
-trimmed mean, and challenge-window early close are to be built.
+Watchers (who protects whom):
+
+- **Miner bot** (ships with the miner software): signs mints within 1%, refreshes the offer
+  (expiry), challenges stale early closes, closes its own vaults at 110%.
+- **Wallet watcher** (built in, no setup): while the wallet is open, triggers the 110% close and
+  settles at term end.
+- **Keepers** (anyone): may trigger an early close or settlement and are paid a small bounty from
+  the vault, within its fee cap, so a holder with the wallet closed is still protected. Whoever
+  triggers it, holders are paid first and no one can redirect the payout.
+
+Build list: (1) peer-to-peer mint flow (miner co-signs through the offer's miner path; bot and
+CLI), (2) stake registry, (3) settlement from 48-of-64 node signatures with the trimmed mean,
+(4) challenge-window early close, (5) keeper bounty. Round collector (11i) is built.
 
 ## 12. kWh price proof (v0, `mwatt-zk`) - research demo, do not deploy
 
