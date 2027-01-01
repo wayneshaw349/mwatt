@@ -258,14 +258,7 @@ pub fn fetch_exchanges() -> Vec<(&'static str, f64)> {
     EXCHANGES
         .iter()
         .filter_map(|(name, url, path)| {
-            let mut req = agent.get(url);
-            // optional free CoinGecko demo key, read from the environment (never typed into chat)
-            if *name == "coingecko" {
-                if let Ok(k) = std::env::var("COINGECKO_API_KEY") {
-                    req = req.set("x-cg-demo-api-key", &k);
-                }
-            }
-            let body = req.call().ok()?.into_string().ok()?;
+            let body = agent.get(url).call().ok()?.into_string().ok()?;
             Some((*name, read_price(&body, path)?))
         })
         .collect()
