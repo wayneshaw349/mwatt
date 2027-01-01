@@ -126,3 +126,17 @@ mwatt-net p2p-close 0.008                  # optional: KAS crashed -> start an e
 mwatt-net p2p-challenge 0.025              # optional: a newer round above 110% cancels it
 mwatt-net p2p-settle 0.025                 # after the term: 48 nodes sign, paid at the median
 ```
+
+## Bots (always running)
+
+```
+mwatt-net prices                          # what each exchange says KAS/USDT is
+mwatt-net node-sign <0-63> [port]         # a committee node: 30-min exchange average, serves signed reports at /r/<round>
+mwatt-net miner-bot --nodes mwatt-nodes.txt   # settle at term end, close at 110%, challenge unfair closes, finalize
+mwatt-net watch --nodes mwatt-nodes.txt       # holder's wallet watcher (same, no challenges; warns under 125%)
+```
+
+`mwatt-nodes.txt` lines: `<index> <url> <xonly key hex>`. On testnet, `--local` signs all 64
+reports in the bot itself from the exchange price, and `--price <kas_usd>` skips the exchanges
+for offline tests. Bots settle the moment the term ends so the 56-of-64 path is always used; if
+fewer than 56 nodes answer they retry each 10 s, and after 24 h settle with 33.

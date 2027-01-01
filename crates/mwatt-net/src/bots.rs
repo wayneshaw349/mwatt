@@ -1,0 +1,429 @@
+//! The always-running bots. Decision logic here is pure and tested; the loops in main.rs only
+//! fetch, call these, and submit.
+//!
+//! - **Node signer**: samples KAS/USDT from several exchanges every minute, keeps a 30-minute
+//!   average of the cross-exchange median, logs it by DAA score, and serves signed reports for
+//!   any past round. The same round always gets the same price (read from the log), so a node can
+//!   never sign two prices for one round.
+//! - **Miner bot** and **wallet watcher**: watch the vault, settle the moment the term ends (so
+//!   the strong 56-of-64 path is the one used), start an early close at <= 110%, challenge an
+//!   unfair close (miner), and finalize after the window.
+
+use mwatt_covenant::p2p::{self as p2pv, P2pVault};
+use secp256k1::{schnorr::Signature, Keypair, Message, Secp256k1, XOnlyPublicKey};
+
+/// Samples in the rolling average (one a minute -> 30 minutes).
+pub const TWAP_SAMPLES: usize = 30;
+/// An exchange more than 2% from the median of the others is ignored for that minute.
+pub const OUTLIER_PPM: i64 = 20_000;
+/// Fewer than this many exchanges answering -> the node skips the minute rather than guess.
+pub const MIN_SOURCES: usize = 2;
+
+/// Median of the exchanges that answered, after dropping any more than 2% from the raw median.
+pub fn exchange_median(prices: &[f64]) -> Option<f64> {
+    let mut p: Vec<f64> = prices
+        .iter()
+        .copied()
+        .filter(|x| x.is_finite() && *x > 0.0)
+        .collect();
+    if p.len() < MIN_SOURCES {
+        return None;
+    }
+    let med = |v: &mut Vec<f64>| {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let n = v.len();
+        if n % 2 == 1 {
+            v[n / 2]
+        } else {
+            (v[n / 2 - 1] + v[n / 2]) / 2.0
+        }
+    };
+    let m = med(&mut p);
+    let mut kept: Vec<f64> = p
+        .into_iter()
+        .filter(|x| ((x - m).abs() / m * 1e6) as i64 <= OUTLIER_PPM)
+        .collect();
+    if kept.len() < MIN_SOURCES {
+        return None;
+    }
+    Some(med(&mut kept))
+}
+
+/// USD per KAS -> sompi per USD (what the covenant works in).
+pub fn sompi_per_usd(kas_usd: f64) -> i64 {
+    (1e8 / kas_usd).round() as i64
+}
+
+/// Rolling 30-minute average, logged by DAA score.
+#[derive(Default, Clone)]
+pub struct PriceLog {
+    samples: Vec<f64>,
+    /// (daa, sompi per USD averaged over the last 30 minutes at that moment)
+    pub log: Vec<(i64, i64)>,
+}
+
+impl PriceLog {
+    pub fn push(&mut self, daa: i64, kas_usd: f64) {
+        self.samples.push(kas_usd);
+        if self.samples.len() > TWAP_SAMPLES {
+            self.samples.remove(0);
+        }
+        let avg = self.samples.iter().sum::<f64>() / self.samples.len() as f64;
+        self.log.push((daa, sompi_per_usd(avg)));
+        // keep 8 days
+        let keep_from = daa - p2pv::FALLBACK_DELAY * 8;
+        self.log.retain(|&(d, _)| d >= keep_from);
+    }
+
+    /// The price this node stands behind for `round`: the last logged average at or before it,
+    /// if that entry is no more than `max_gap` DAA older than the round. None for future rounds.
+    pub fn price_for(&self, round: i64, now: i64, max_gap: i64) -> Option<i64> {
+        if round > now {
+            return None;
+        }
+        self.log
+            .iter()
+            .rev()
+            .find(|&&(d, _)| d <= round)
+            .filter(|&&(d, _)| round - d <= max_gap)
+            .map(|&(_, p)| p)
+    }
+
+    pub fn to_text(&self) -> String {
+        self.log.iter().map(|(d, p)| format!("{d} {p}\n")).collect()
+    }
+    pub fn from_text(t: &str) -> Self {
+        let log = t
+            .lines()
+            .filter_map(|l| {
+                let mut it = l.split_whitespace();
+                Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+            })
+            .collect();
+        PriceLog {
+            samples: vec![],
+            log,
+        }
+    }
+}
+
+/// One signed report line as a node serves it: `<index> <round> <price> <sig hex>`.
+pub fn report_line(index: usize, key: &Keypair, round: i64, price: i64) -> String {
+    let m = Message::from_digest(p2pv::node_message(round, price));
+    let sig = Secp256k1::new().sign_schnorr_no_aux_rand(&m, key);
+    format!("{index} {round} {price} {}", hex::encode(sig.serialize()))
+}
+
+/// Check a line a node served: right node, right round, valid signature.
+pub fn parse_report(line: &str, keys: &[[u8; 32]], round: i64) -> Option<crate::cov::Report> {
+    let mut it = line.split_whitespace();
+    let i: usize = it.next()?.parse().ok()?;
+    let r: i64 = it.next()?.parse().ok()?;
+    let p: i64 = it.next()?.parse().ok()?;
+    let s: [u8; 64] = hex::decode(it.next()?).ok()?.try_into().ok()?;
+    if r != round || p <= 0 || i >= keys.len() {
+        return None;
+    }
+    let pk = XOnlyPublicKey::from_slice(&keys[i]).ok()?;
+    let sig = Signature::from_slice(&s).ok()?;
+    let m = Message::from_digest(p2pv::node_message(round, p));
+    Secp256k1::verification_only()
+        .verify_schnorr(&sig, &m, &pk)
+        .ok()?;
+    Some((i, p, s))
+}
+
+/// Keep one report per node, sort low to high (the covenant's order), and cap at the committee.
+pub fn assemble(mut r: Vec<crate::cov::Report>) -> Vec<crate::cov::Report> {
+    r.sort_by_key(|x| x.0);
+    r.dedup_by_key(|x| x.0);
+    r.sort_by_key(|x| x.1);
+    r.truncate(p2pv::COMMITTEE);
+    r
+}
+
+/// True if the vault's KAS is at or below 110% of what holders are owed at `price`.
+pub fn at_or_below_line(v: &P2pVault, vault_sompi: u64, price: i64) -> bool {
+    let owed = p2pv::owed_at(v, price).max(0) as i128;
+    (vault_sompi as i128) * 100 <= owed * p2pv::CLOSE_AT_PCT as i128
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Role {
+    Miner,
+    Holder,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Action {
+    Wait,
+    /// Term over: settle (56 signatures, or 33 once 24 h have passed).
+    Settle,
+    /// Start an early close at this round.
+    Close(i64),
+    /// Cancel a close with this newer round.
+    Challenge(i64),
+    /// Window over: pay out at the close price.
+    Finalize,
+}
+
+/// What to do now. `latest` is the newest round with a committee median, if one was fetched.
+pub fn decide(
+    v: &P2pVault,
+    vault_sompi: u64,
+    now: i64,
+    latest: Option<(i64, i64)>,
+    role: Role,
+) -> Action {
+    if v.state == p2pv::STATE_CLOSING {
+        if now >= v.close_round + p2pv::CHALLENGE_WINDOW {
+            return Action::Finalize;
+        }
+        if role == Role::Miner {
+            if let Some((r, med)) = latest {
+                if r > v.close_round && !at_or_below_line(v, vault_sompi, med) {
+                    return Action::Challenge(r);
+                }
+            }
+        }
+        return Action::Wait;
+    }
+    if now >= v.ends_at {
+        return Action::Settle;
+    }
+    if let Some((r, med)) = latest {
+        if r <= now && at_or_below_line(v, vault_sompi, med) {
+            return Action::Close(r);
+        }
+    }
+    Action::Wait
+}
+
+/// Backing as a percent of what is owed (for the watcher's warning line).
+pub fn backing_pct(v: &P2pVault, vault_sompi: u64, price: i64) -> f64 {
+    let owed = p2pv::owed_at(v, price).max(1) as f64;
+    vault_sompi as f64 / owed * 100.0
+}
+
+/// Public KAS/USDT ticker endpoints and how to read the last price from each.
+pub const EXCHANGES: &[(&str, &str, &[&str])] = &[
+    (
+        "gate",
+        "https://api.gateio.ws/api/v4/spot/tickers?currency_pair=KAS_USDT",
+        &["0", "last"],
+    ),
+    (
+        "mexc",
+        "https://api.mexc.com/api/v3/ticker/price?symbol=KASUSDT",
+        &["price"],
+    ),
+    (
+        "kucoin",
+        "https://api.kucoin.com/api/v1/market/orderbook/level1?symbol=KAS-USDT",
+        &["data", "price"],
+    ),
+    (
+        "bybit",
+        "https://api.bybit.com/v5/market/tickers?category=spot&symbol=KASUSDT",
+        &["result", "list", "0", "lastPrice"],
+    ),
+    (
+        "bitget",
+        "https://api.bitget.com/api/v2/spot/market/tickers?symbol=KASUSDT",
+        &["data", "0", "lastPr"],
+    ),
+];
+
+/// Follow `path` through a JSON answer to a number (numbers often arrive as strings).
+pub fn read_price(body: &str, path: &[&str]) -> Option<f64> {
+    let mut v: serde_json::Value = serde_json::from_str(body).ok()?;
+    for k in path {
+        v = match k.parse::<usize>() {
+            Ok(i) => v.get(i)?.clone(),
+            Err(_) => v.get(*k)?.clone(),
+        };
+    }
+    match v {
+        serde_json::Value::String(s) => s.parse().ok(),
+        serde_json::Value::Number(n) => n.as_f64(),
+        _ => None,
+    }
+}
+
+/// Ask every exchange once (blocking, 5 s timeout each). Returns the prices that came back.
+pub fn fetch_exchanges() -> Vec<(&'static str, f64)> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(5))
+        .build();
+    EXCHANGES
+        .iter()
+        .filter_map(|(name, url, path)| {
+            let body = agent.get(url).call().ok()?.into_string().ok()?;
+            Some((*name, read_price(&body, path)?))
+        })
+        .collect()
+}
+
+/// Ask every node in the list for its signed report for `round`. List lines: `<index> <url>`.
+pub fn fetch_reports(nodes: &str, keys: &[[u8; 32]], round: i64) -> Vec<crate::cov::Report> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(3))
+        .build();
+    let got = nodes
+        .lines()
+        .filter_map(|l| {
+            let url = l.split_whitespace().nth(1)?;
+            let body = agent
+                .get(&format!("{}/r/{round}", url.trim_end_matches('/')))
+                .call()
+                .ok()?
+                .into_string()
+                .ok()?;
+            parse_report(body.trim(), keys, round)
+        })
+        .collect();
+    assemble(got)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cov::xonly;
+
+    fn key(i: u8) -> Keypair {
+        Keypair::from_seckey_slice(&Secp256k1::new(), &[i + 1; 32]).unwrap()
+    }
+    fn vault() -> P2pVault {
+        P2pVault {
+            units: 100_000,        // 100 M-watt
+            kwh_micro_usd: 45_000, // $0.045
+            ends_at: 100_000,
+            opened_at: 0,
+            state: p2pv::STATE_OPEN,
+            close_round: 0,
+            close_price: 0,
+            fee_per_transfer: 1_000_000,
+            holder_key: xonly(&key(0)),
+            miner_key: xonly(&key(1)),
+            committee_hash: [0; 32],
+        }
+    }
+    const P: i64 = 4_000_000_000; // $0.025 a KAS
+
+    #[test]
+    fn exchange_median_drops_a_bad_exchange_and_needs_two() {
+        assert_eq!(exchange_median(&[0.025, 0.0251, 0.0249, 0.05]), Some(0.025));
+        assert_eq!(exchange_median(&[0.025]), None);
+        assert_eq!(exchange_median(&[0.025, f64::NAN, -1.0]), None);
+    }
+
+    #[test]
+    fn log_gives_one_price_per_round_and_none_for_the_future() {
+        let mut l = PriceLog::default();
+        for (i, px) in [0.025, 0.026, 0.027].iter().enumerate() {
+            l.push(600 * (i as i64 + 1), *px);
+        }
+        let a = l.price_for(1300, 2000, 600).unwrap();
+        assert_eq!(a, l.price_for(1300, 5000, 600).unwrap()); // same round, same price, later
+        assert_eq!(l.price_for(2500, 2000, 600), None); // future
+        assert_eq!(l.price_for(5000, 6000, 600), None); // no sample near it
+        assert_eq!(PriceLog::from_text(&l.to_text()).log, l.log);
+    }
+
+    #[test]
+    fn reports_round_trip_and_forgeries_fail() {
+        let ks: Vec<Keypair> = (0..4).map(key).collect();
+        let keys: Vec<[u8; 32]> = ks.iter().map(xonly).collect();
+        let line = report_line(2, &ks[2], 600, P);
+        assert_eq!(
+            parse_report(&line, &keys, 600).map(|r| (r.0, r.1)),
+            Some((2, P))
+        );
+        assert!(parse_report(&line, &keys, 1200).is_none()); // wrong round
+        assert!(parse_report(&report_line(1, &ks[2], 600, P), &keys, 600).is_none()); // claims another node
+        let tampered = line.replace(&P.to_string(), &(P + 1).to_string());
+        assert!(parse_report(&tampered, &keys, 600).is_none());
+    }
+
+    #[test]
+    fn assemble_keeps_one_per_node_sorted() {
+        let r = assemble(vec![
+            (3, 9, [0; 64]),
+            (1, 5, [0; 64]),
+            (3, 9, [0; 64]),
+            (2, 7, [0; 64]),
+        ]);
+        assert_eq!(
+            r.iter().map(|x| (x.0, x.1)).collect::<Vec<_>>(),
+            vec![(1, 5), (2, 7), (3, 9)]
+        );
+    }
+
+    #[test]
+    fn decisions() {
+        let v = vault();
+        let owed = p2pv::owed_at(&v, P) as u64;
+        let healthy = owed * 2;
+        let thin = owed * 105 / 100;
+        use Action::*;
+        assert_eq!(
+            decide(&v, healthy, 50_000, Some((49_800, P)), Role::Miner),
+            Wait
+        );
+        assert_eq!(
+            decide(&v, thin, 50_000, Some((49_800, P)), Role::Holder),
+            Close(49_800)
+        );
+        assert_eq!(decide(&v, healthy, 100_000, None, Role::Holder), Settle); // the moment it ends
+        let c = v.closing(49_800, P);
+        // price recovered: the miner challenges, the holder waits
+        assert_eq!(
+            decide(&c, thin, 50_500, Some((50_400, P / 2)), Role::Miner),
+            Challenge(50_400)
+        );
+        assert_eq!(
+            decide(&c, thin, 50_500, Some((50_400, P / 2)), Role::Holder),
+            Wait
+        );
+        // still below: no challenge; window over: finalize
+        assert_eq!(
+            decide(&c, thin, 50_500, Some((50_400, P)), Role::Miner),
+            Wait
+        );
+        assert_eq!(
+            decide(
+                &c,
+                thin,
+                49_800 + p2pv::CHALLENGE_WINDOW,
+                None,
+                Role::Holder
+            ),
+            Finalize
+        );
+    }
+
+    #[test]
+    fn reads_each_exchange_shape() {
+        assert_eq!(
+            read_price(r#"[{"last":"0.0251"}]"#, &["0", "last"]),
+            Some(0.0251)
+        );
+        assert_eq!(read_price(r#"{"price":"0.025"}"#, &["price"]), Some(0.025));
+        assert_eq!(
+            read_price(r#"{"data":{"price":"0.025"}}"#, &["data", "price"]),
+            Some(0.025)
+        );
+        assert_eq!(
+            read_price(
+                r#"{"result":{"list":[{"lastPrice":"0.025"}]}}"#,
+                &["result", "list", "0", "lastPrice"]
+            ),
+            Some(0.025)
+        );
+        assert_eq!(
+            read_price(r#"{"data":[{"lastPr":0.025}]}"#, &["data", "0", "lastPr"]),
+            Some(0.025)
+        );
+        assert_eq!(read_price(r#"{"error":"x"}"#, &["price"]), None);
+    }
+}

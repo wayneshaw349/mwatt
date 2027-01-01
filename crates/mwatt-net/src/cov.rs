@@ -2298,11 +2298,28 @@ pub fn build_p2p_payout(
         )
     } else {
         let p: Vec<i64> = reports.iter().map(|r| r.1).collect();
-        (
-            p2pv::settle_price(&p),
-            p2pv::PATH_SETTLE,
-            vault.ends_at as u64,
-        )
+        if (reports.len() as i64) < p2pv::FALLBACK_QUORUM {
+            return Err(format!(
+                "only {} node reports; need {} (or {} after 24 h)",
+                reports.len(),
+                p2pv::QUORUM,
+                p2pv::FALLBACK_QUORUM
+            ));
+        }
+        if (reports.len() as i64) < p2pv::QUORUM {
+            // backstop: fewer than 56 answered, allowed once 24 h have passed since the end
+            (
+                p2pv::settle_price(&p),
+                p2pv::PATH_SETTLE_LATE,
+                (vault.ends_at + p2pv::FALLBACK_DELAY) as u64,
+            )
+        } else {
+            (
+                p2pv::settle_price(&p),
+                p2pv::PATH_SETTLE,
+                vault.ends_at as u64,
+            )
+        }
     };
     let amt = vault_utxo.1.amount;
     let owed = (p2pv::owed_at(vault, price).max(0) as u64).min(amt);
@@ -2633,6 +2650,23 @@ mod p2p_flow_tests {
                 mwatt_covenant::p2p::p2pk_spk(&xonly(who))
             );
         }
+    }
+
+    #[test]
+    fn bots_fall_back_to_late_settle_when_nodes_strike() {
+        let w = minted();
+        // only 40 of 64 nodes answer: the builder uses the 24-hour path with 33+
+        let r = committee_reports(&w.committee, w.vault.ends_at, w.price, 40);
+        let (tx, e) =
+            build_p2p_payout(&w.user, &w.vault, &w.vault_utxo, &r, &w.keys, false).unwrap();
+        assert_eq!(
+            tx.lock_time,
+            (w.vault.ends_at + mwatt_covenant::p2p::FALLBACK_DELAY) as u64
+        );
+        assert_eq!(verify(&tx, &e), Ok(()));
+        // 32 answer: refused with a clear reason, nothing built
+        let r = committee_reports(&w.committee, w.vault.ends_at, w.price, 32);
+        assert!(build_p2p_payout(&w.user, &w.vault, &w.vault_utxo, &r, &w.keys, false).is_err());
     }
 
     #[test]

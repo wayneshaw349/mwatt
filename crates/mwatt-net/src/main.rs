@@ -20,6 +20,10 @@
 //!   mwatt-net p2p-close <kas_usd>       start an early close (the median must show backing <= 110%)
 //!   mwatt-net p2p-challenge <kas_usd>   cancel a started close with a newer round above 110%
 //!   mwatt-net p2p-finalize              after the 10-minute window: pay out at the close price
+//!   mwatt-net node-sign <i> [port]      run committee node i: 30-min exchange average, serves signed reports
+//!   mwatt-net miner-bot [--local | --nodes f]  settle at term end, close at 110%, challenge, finalize
+//!   mwatt-net watch [--local | --nodes f]      the holder's watcher: same, without challenging
+//!   mwatt-net prices                    what each exchange says KAS/USDT is now
 //!   mwatt-net oracles-keygen            make 5 testnet oracle keys (you act as all five)
 //!   mwatt-net beacon-create <kas_usd>   put the price beacon on chain
 //!   mwatt-net beacon-update <kas_usd>   post a newer price (3 of 5 oracles sign)
@@ -37,6 +41,7 @@
 //! Options: --public (a community testnet node, no node of your own needed), or
 //! --rpc ws://127.0.0.1:17210 (your node's wRPC Borsh port); --net 10 | 12 (testnet).
 
+mod bots;
 mod cov;
 
 use std::{fs, path::Path, process::exit};
@@ -80,6 +85,9 @@ struct Opts {
     term_fee_pct: f64,
     floor_ppm: i64,
     drawdown_pct: f64,
+    local: bool,
+    nodes: String,
+    price_override: Option<f64>,
     args: Vec<String>,
 }
 
@@ -92,6 +100,9 @@ fn opts() -> Opts {
         term_fee_pct: 0.3,
         floor_ppm: 750,
         drawdown_pct: 0.0,
+        local: false,
+        nodes: "mwatt-nodes.txt".into(),
+        price_override: None,
         args: vec![],
     };
     let mut it = std::env::args().skip(1);
@@ -111,6 +122,16 @@ fn opts() -> Opts {
                     .unwrap_or_else(|| die("--fee <sompi>"))
             }
             "--public" => o.rpc = "public".into(),
+            "--local" => o.local = true,
+            "--nodes" => o.nodes = it.next().unwrap_or_else(|| die("--nodes <file>")),
+            "--price" => {
+                o.price_override = Some(
+                    it.next()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|&v: &f64| v > 0.0)
+                        .unwrap_or_else(|| die("--price <kas_usd>")),
+                )
+            }
             "--drawdown" => {
                 o.drawdown_pct = it
                     .next()
@@ -373,6 +394,213 @@ fn load_p2p() -> (mwatt_covenant::p2p::P2pVault, cov::Utxo) {
         ),
     );
     (v, u)
+}
+
+/// One bot action on this folder's vault: build, submit, update the state file.
+async fn p2p_act(
+    c: &KaspaRpcClient,
+    k: &Keypair,
+    act: bots::Action,
+    reports: &[cov::Report],
+    keys: &[[u8; 32]],
+) -> Result<String, String> {
+    use bots::Action::*;
+    let (v, u) = load_p2p();
+    let coins = utxos_of(c, &address_of(k)).await;
+    let (tx, next, what) = match act {
+        Wait => return Ok(String::new()),
+        Settle => {
+            let (tx, _) = cov::build_p2p_payout(k, &v, &u, reports, keys, false)?;
+            (tx, None, "settled")
+        }
+        Close(r) => {
+            let (tx, _, n) = cov::build_p2p_close(k, &v, &u, reports, keys, r, &coins)?;
+            (tx, Some(n), "early close started")
+        }
+        Challenge(r) => {
+            let (tx, _, n) = cov::build_p2p_challenge(k, &v, &u, reports, keys, r, &coins)?;
+            (tx, Some(n), "close challenged")
+        }
+        Finalize => {
+            let (tx, _) = cov::build_p2p_payout(k, &v, &u, &[], keys, true)?;
+            (tx, None, "paid out at the close price")
+        }
+    };
+    let id = c
+        .submit_transaction(RpcTransaction::from(&tx), false)
+        .await
+        .map_err(|e| format!("node refused: {e}"))?;
+    match next {
+        Some(n) => save_p2p(&n, id, 0, tx.outputs[0].value),
+        None => state_set(&[("p2p_tx", String::new())]),
+    }
+    Ok(format!("{what} - tx {id}"))
+}
+
+/// KAS/USD now: `--price` if given (offline testing), else the exchanges' median.
+async fn market_price(o: &Opts) -> Option<f64> {
+    if let Some(p) = o.price_override {
+        return Some(p);
+    }
+    let got = tokio::task::spawn_blocking(bots::fetch_exchanges)
+        .await
+        .ok()?;
+    bots::exchange_median(&got.iter().map(|x| x.1).collect::<Vec<_>>())
+}
+
+/// Committee reports for `round`: from the node list, or (`--local`, testnet) all 64 signed here.
+async fn round_reports(o: &Opts, keys: &[[u8; 32]], round: i64) -> Vec<cov::Report> {
+    if o.local {
+        let Some(px) = market_price(o).await else {
+            return vec![];
+        };
+        return cov::committee_reports(
+            &load_committee(),
+            round,
+            bots::sompi_per_usd(px),
+            mwatt_covenant::p2p::COMMITTEE,
+        );
+    }
+    let nodes = fs::read_to_string(&o.nodes).unwrap_or_default();
+    let keys = keys.to_vec();
+    tokio::task::spawn_blocking(move || bots::fetch_reports(&nodes, &keys, round))
+        .await
+        .unwrap_or_default()
+}
+
+fn committee_keys(o: &Opts) -> Vec<[u8; 32]> {
+    if o.local || Path::new(COMMITTEE_FILE).exists() {
+        return load_committee().iter().map(cov::xonly).collect();
+    }
+    // public list: `<index> <url> <xonly hex>` per line
+    let t = fs::read_to_string(&o.nodes)
+        .unwrap_or_else(|_| die("no node list - pass --nodes <file> or --local"));
+    let mut keys = vec![[0u8; 32]; mwatt_covenant::p2p::COMMITTEE];
+    for l in t.lines() {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if let (Some(i), Some(h)) = (f.first().and_then(|x| x.parse::<usize>().ok()), f.get(2)) {
+            if let Some(k) = hex::decode(h).ok().and_then(|b| b.try_into().ok()) {
+                if i < keys.len() {
+                    keys[i] = k;
+                }
+            }
+        }
+    }
+    keys
+}
+
+async fn bot_loop(o: &Opts, role: bots::Role) {
+    let k = load_key();
+    let keys = committee_keys(o);
+    let c = connect(o).await;
+    let who = if role == bots::Role::Miner {
+        "miner bot"
+    } else {
+        "wallet watcher"
+    };
+    println!("{who} running - checks every 10 s. Ctrl+C stops it.");
+    let mut last: Option<(i64, i64)> = None;
+    loop {
+        if state_get("p2p_tx").is_none_or(|t| t.is_empty()) {
+            println!("no open vault in this folder - {who} stopping");
+            return;
+        }
+        let (v, u) = load_p2p();
+        let now = daa_now(&c).await;
+        // the newest round the nodes have had a full minute to sign
+        let round = now / ROUND_DAA * ROUND_DAA - ROUND_DAA;
+        if last.is_none_or(|(r, _)| r < round) {
+            let r = round_reports(o, &keys, round).await;
+            if r.len() as i64 >= mwatt_covenant::p2p::QUORUM {
+                let med =
+                    mwatt_covenant::p2p::settle_price(&r.iter().map(|x| x.1).collect::<Vec<_>>());
+                let pct = bots::backing_pct(&v, u.1.amount, med);
+                if pct < 125.0 {
+                    println!(
+                        "warning: backing {pct:.0}% of what holders are owed (early close at 110%)"
+                    );
+                }
+                last = Some((round, med));
+            }
+        }
+        let act = bots::decide(&v, u.1.amount, now, last, role);
+        if act != bots::Action::Wait {
+            let reports = match act {
+                bots::Action::Settle => round_reports(o, &keys, v.ends_at).await,
+                bots::Action::Close(r) | bots::Action::Challenge(r) => {
+                    round_reports(o, &keys, r).await
+                }
+                _ => vec![],
+            };
+            match p2p_act(&c, &k, act, &reports, &keys).await {
+                Ok(m) => println!("{m}"),
+                Err(e) => println!("{act:?} not done yet: {e}"),
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    }
+}
+
+/// Node signer: log the 30-minute average every minute and serve signed reports on `port`.
+async fn node_loop(o: &Opts, index: usize, port: u16) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::{Arc, Mutex};
+    let key = load_committee()[index]; // testnet: you run all 64; a real node loads only its own key
+    let file = format!("mwatt-node-{index}-prices.txt");
+    let log = Arc::new(Mutex::new(bots::PriceLog::from_text(
+        &fs::read_to_string(&file).unwrap_or_default(),
+    )));
+    let now_daa = Arc::new(Mutex::new(0i64));
+    let (l2, n2) = (log.clone(), now_daa.clone());
+    let listener = std::net::TcpListener::bind(("0.0.0.0", port))
+        .unwrap_or_else(|e| die(&format!("port {port}: {e}")));
+    std::thread::spawn(move || {
+        for s in listener.incoming().flatten() {
+            let mut line = String::new();
+            let _ = BufReader::new(&s).read_line(&mut line);
+            let round = line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|p| p.strip_prefix("/r/"))
+                .and_then(|r| r.parse::<i64>().ok());
+            let now = *n2.lock().unwrap();
+            let body = round
+                .and_then(|r| {
+                    l2.lock()
+                        .unwrap()
+                        .price_for(r, now, 2 * ROUND_DAA)
+                        .map(|p| bots::report_line(index, &key, r, p))
+                })
+                .unwrap_or_default();
+            let status = if body.is_empty() {
+                "404 Not Found"
+            } else {
+                "200 OK"
+            };
+            let _ = write!(
+                &s,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let c = connect(o).await;
+    println!("node {index} signing on port {port} - one sample a minute, 30-minute average. Ctrl+C stops it.");
+    loop {
+        let d = daa_now(&c).await;
+        *now_daa.lock().unwrap() = d;
+        match market_price(o).await {
+            Some(px) => {
+                let mut l = log.lock().unwrap();
+                l.push(d, px);
+                let _ = fs::write(&file, l.to_text());
+            }
+            None => {
+                println!("fewer than 2 exchanges answered - skipping this minute (no guess signed)")
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    }
 }
 
 async fn daa_now(c: &KaspaRpcClient) -> i64 {
@@ -1585,6 +1813,30 @@ async fn main() {
             fs::write(COMMITTEE_FILE, lines.join("\n") + "\n")
                 .unwrap_or_else(|e| die(&format!("{e}")));
             println!("made 64 testnet committee node keys in {COMMITTEE_FILE} (testnet only; never share the file)");
+        }
+        Some("miner-bot") => bot_loop(&o, bots::Role::Miner).await,
+        Some("watch") => bot_loop(&o, bots::Role::Holder).await,
+        Some("node-sign") => {
+            let i: usize = o
+                .args
+                .get(1)
+                .and_then(|x| x.parse().ok())
+                .filter(|&i| i < mwatt_covenant::p2p::COMMITTEE)
+                .unwrap_or_else(|| die("node-sign <index 0-63> [port]"));
+            let port: u16 = o
+                .args
+                .get(2)
+                .and_then(|x| x.parse().ok())
+                .unwrap_or(8160 + i as u16);
+            node_loop(&o, i, port).await
+        }
+        Some("prices") => {
+            for (n, p) in tokio::task::spawn_blocking(bots::fetch_exchanges)
+                .await
+                .unwrap_or_default()
+            {
+                println!("{n:8} {p}");
+            }
         }
         Some("p2p-mint") => {
             let usage = "p2p-mint <mwatt> <kwh_usd> <kas_usd> [--miner-price <kas_usd>]";
