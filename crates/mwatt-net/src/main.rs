@@ -11,7 +11,7 @@
 //!   mwatt-net balance                   your UTXOs and total
 //!   mwatt-net send <address> <kas>      send testnet KAS (signed here, submitted to your node)
 //!   mwatt-net budgets                   compute budgets this tool declares per covenant input
-//!   mwatt-net committee-keygen          make 64 testnet node keys (you act as the whole committee)
+//!   mwatt-net committee-keygen          make the 64-node testnet registry (each vault picks 13 at mint)
 //!   mwatt-net p2p-mint <mwatt> <kwh> <kas_usd> [--miner-price <kas_usd>]
 //!                                       peer-to-peer mint: you propose the price, the miner bot signs if within 1%
 //!   mwatt-net p2p-show                  the peer-to-peer vault this folder holds
@@ -19,7 +19,7 @@
 //!   mwatt-net p2p-sell <mwatt> <kas>    offer part of your vault; writes mwatt-trade-offer.txt for the buyer
 //!   mwatt-net p2p-buy <offer file>      buyer: build the trade, sign your KAS; writes mwatt-trade-proposal.txt
 //!   mwatt-net p2p-accept <proposal>     seller: check it pays your price, sign, submit (atomic)
-//!   mwatt-net p2p-settle <kas_usd>      after the term: 56 committee nodes sign, pay out at the median
+//!   mwatt-net p2p-settle <kas_usd>      after the term: 11 of the vault's 13 nodes sign, pay out at the median
 //!   mwatt-net p2p-close <kas_usd>       start an early close (the median must show backing <= 110%)
 //!   mwatt-net p2p-challenge <kas_usd>   cancel a started close with a newer round above 110%
 //!   mwatt-net p2p-finalize <kas_usd>    after the 10-minute window: pay out at a fresh committee price
@@ -71,6 +71,8 @@ use secp256k1::{Keypair, Message, Secp256k1, SecretKey};
 const KEY_FILE: &str = "mwatt-testnet.key";
 const ORACLE_FILE: &str = "mwatt-testnet-oracles.key";
 const COMMITTEE_FILE: &str = "mwatt-testnet-committee.key";
+/// Testnet node registry size (the staked nodes); each vault is priced by 13 of them.
+const REGISTRY: usize = 64;
 /// Testnet round length: one minute of DAA score.
 const ROUND_DAA: i64 = 600;
 const BEACON_FILE: &str = "mwatt-testnet-beacon.txt";
@@ -325,10 +327,22 @@ fn load_committee() -> Vec<Keypair> {
             Keypair::from_secret_key(&Secp256k1::new(), &sk)
         })
         .collect();
-    if v.len() != mwatt_covenant::p2p::COMMITTEE {
-        die("committee file must hold 64 keys");
+    if v.len() != REGISTRY {
+        die("committee file must hold 64 registry keys");
     }
     v
+}
+
+/// This folder's vault committee: the 13 registry nodes picked at mint (as registry indices).
+fn vault_members() -> Vec<usize> {
+    need("p2p_members")
+        .split(',')
+        .map(|x| x.parse().unwrap_or_else(|_| die("state file is damaged")))
+        .collect()
+}
+fn vault_committee() -> Vec<Keypair> {
+    let reg = load_committee();
+    vault_members().iter().map(|&i| reg[i]).collect()
 }
 
 fn kas_price(o: &Opts, i: usize, usage: &str) -> i64 {
@@ -458,7 +472,7 @@ async fn round_reports(o: &Opts, keys: &[[u8; 32]], round: i64) -> Vec<cov::Repo
             return vec![];
         };
         return cov::committee_reports(
-            &load_committee(),
+            &vault_committee(),
             round,
             bots::sompi_per_usd(px),
             mwatt_covenant::p2p::COMMITTEE,
@@ -466,34 +480,46 @@ async fn round_reports(o: &Opts, keys: &[[u8; 32]], round: i64) -> Vec<cov::Repo
     }
     let nodes = fs::read_to_string(&o.nodes).unwrap_or_default();
     let keys = keys.to_vec();
-    tokio::task::spawn_blocking(move || bots::fetch_reports(&nodes, &keys, round))
+    let members = vault_members();
+    tokio::task::spawn_blocking(move || bots::fetch_reports(&nodes, &members, &keys, round))
         .await
         .unwrap_or_default()
 }
 
 fn committee_keys(o: &Opts) -> Vec<[u8; 32]> {
+    let members = vault_members();
     if o.local || Path::new(COMMITTEE_FILE).exists() {
-        return load_committee().iter().map(cov::xonly).collect();
+        return vault_committee().iter().map(cov::xonly).collect();
     }
-    // public list: `<index> <url> <xonly hex>` per line
+    // public registry list: `<index> <url> <xonly hex>` per line
     let t = fs::read_to_string(&o.nodes)
         .unwrap_or_else(|_| die("no node list - pass --nodes <file> or --local"));
-    let mut keys = vec![[0u8; 32]; mwatt_covenant::p2p::COMMITTEE];
+    let mut reg = std::collections::HashMap::new();
     for l in t.lines() {
         let f: Vec<&str> = l.split_whitespace().collect();
         if let (Some(i), Some(h)) = (f.first().and_then(|x| x.parse::<usize>().ok()), f.get(2)) {
-            if let Some(k) = hex::decode(h).ok().and_then(|b| b.try_into().ok()) {
-                if i < keys.len() {
-                    keys[i] = k;
-                }
+            if let Some(k) = hex::decode(h)
+                .ok()
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            {
+                reg.insert(i, k);
             }
         }
     }
-    keys
+    members
+        .iter()
+        .map(|i| {
+            *reg.get(i)
+                .unwrap_or_else(|| die("a committee node is missing from the node list"))
+        })
+        .collect()
 }
 
 async fn bot_loop(o: &Opts, role: bots::Role) {
     let k = load_key();
+    if state_get("p2p_tx").is_none_or(|t| t.is_empty()) {
+        die("no open vault in this folder - mint one first");
+    }
     let keys = committee_keys(o);
     let c = connect(o).await;
     let who = if role == bots::Role::Miner {
@@ -556,7 +582,7 @@ async fn bot_loop(o: &Opts, role: bots::Role) {
 async fn node_loop(o: &Opts, index: usize, port: u16) {
     use std::io::{BufRead, BufReader, Write};
     use std::sync::{Arc, Mutex};
-    let key = load_committee()[index]; // testnet: you run all 64; a real node loads only its own key
+    let key = load_committee()[index]; // testnet: you run the whole registry; a real node loads only its own key
     let file = format!("mwatt-node-{index}-prices.txt");
     let log = Arc::new(Mutex::new(bots::PriceLog::from_text(
         &fs::read_to_string(&file).unwrap_or_default(),
@@ -1883,7 +1909,7 @@ async fn main() {
             if fs::metadata(COMMITTEE_FILE).is_ok() {
                 die("committee file already exists - refusing to overwrite it");
             }
-            let lines: Vec<String> = (0..mwatt_covenant::p2p::COMMITTEE)
+            let lines: Vec<String> = (0..REGISTRY)
                 .map(|_| {
                     hex::encode(SecretKey::new(&mut secp256k1::rand::thread_rng()).secret_bytes())
                 })
@@ -1899,7 +1925,7 @@ async fn main() {
                 .args
                 .get(1)
                 .and_then(|x| x.parse().ok())
-                .filter(|&i| i < mwatt_covenant::p2p::COMMITTEE)
+                .filter(|&i| i < REGISTRY)
                 .unwrap_or_else(|| die("node-sign <index 0-63> [port]"));
             let port: u16 = o
                 .args
@@ -1930,7 +1956,18 @@ async fn main() {
             }
             let k = load_key();
             let keys: Vec<[u8; 32]> = load_oracles().iter().map(cov::xonly).collect();
-            let committee: Vec<[u8; 32]> = load_committee().iter().map(cov::xonly).collect();
+            // pick the vault's 13 nodes: the wallet commits to a nonce, the miner bot reveals its
+            // own, the wallet reveals; the mix picks from the registry (testnet: you are both)
+            let mut rng = secp256k1::rand::thread_rng();
+            let user_nonce: [u8; 32] = secp256k1::rand::Rng::gen(&mut rng);
+            let sent_commit = cov::commit(&user_nonce);
+            let miner_nonce: [u8; 32] = secp256k1::rand::Rng::gen(&mut rng);
+            if cov::commit(&user_nonce) != sent_commit {
+                die("the wallet's reveal does not match its commitment - nothing minted");
+            }
+            let members = cov::pick_committee(REGISTRY, &cov::mix(&user_nonce, &miner_nonce));
+            let reg = load_committee();
+            let committee: Vec<[u8; 32]> = members.iter().map(|&i| cov::xonly(&reg[i])).collect();
             // the offer's template must match the one it was created with (it names the beacon)
             let bid = load_beacon().0;
             let t = cov::offer_template(&k, &keys, bid.as_bytes());
@@ -1993,7 +2030,13 @@ async fn main() {
                 .unwrap_or_else(|e| die(&format!("node refused: {e}")));
             let nb = tx.outputs.len() - 1;
             save_p2p(&v, id, 0, plan.vault_kas as u64);
+            let mlist = members
+                .iter()
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
             state_set(&[
+                ("p2p_members", mlist.clone()),
                 ("offer_tx", hex::encode(id.as_bytes())),
                 ("offer_index", "1".into()),
                 ("offer_kas", tx.outputs[1].value.to_string()),
@@ -2002,7 +2045,7 @@ async fn main() {
                 ("nodebox_kas", tx.outputs[nb].value.to_string()),
             ]);
             println!(
-                "minted {mwatt} M-watt peer to peer at KAS ${:.5} (miner bot agreed): owed {:.4} KAS, miner locked {:.4}, vault {:.4} KAS, term ends at DAA {ends} - tx {id}",
+                "committee: registry nodes {mlist}\nminted {mwatt} M-watt peer to peer at KAS ${:.5} (miner bot agreed): owed {:.4} KAS, miner locked {:.4}, vault {:.4} KAS, term ends at DAA {ends} - tx {id}",
                 1e8 / price as f64,
                 plan.owed as f64 / 1e8,
                 plan.miner_lock as f64 / 1e8,
@@ -2107,7 +2150,7 @@ async fn main() {
             let t = fs::read_to_string(o.args.get(1).map(String::as_str).unwrap_or(OFFER_FILE))
                 .unwrap_or_else(|_| die("p2p-buy <offer file>"));
             let f: Vec<&str> = t.split_whitespace().collect();
-            if f.len() != 16 {
+            if f.len() != 17 {
                 die("offer file is damaged");
             }
             let n = |i: usize| {
@@ -2205,12 +2248,30 @@ async fn main() {
                 min_price as f64 / 1e8
             );
         }
+        Some("p2p-mutual") => {
+            // holder and miner agree a split at a KAS price; no committee (testnet: you are both)
+            let usage = "p2p-mutual <kas_usd>";
+            let price = kas_price(&o, 1, usage);
+            let k = load_key();
+            let (v, u) = load_p2p();
+            let tx = cov::build_p2p_mutual(&k, &k, &v, &u, price).unwrap_or_else(|e| die(&e));
+            let c = connect(&o).await;
+            let id = c
+                .submit_transaction(RpcTransaction::from(&tx), false)
+                .await
+                .unwrap_or_else(|e| die(&format!("node refused: {e}")));
+            state_set(&[("p2p_tx", String::new())]);
+            println!(
+                "closed by mutual agreement - holder {:.4} KAS - tx {id}",
+                tx.outputs[0].value as f64 / 1e8
+            );
+        }
         Some("p2p-settle") | Some("p2p-close") | Some("p2p-challenge") | Some("p2p-finalize") => {
             let cmd = o.args[0].clone();
             let usage = "p2p-settle|p2p-close|p2p-challenge|p2p-finalize <kas_usd>";
             let k = load_key();
             let (v, u) = load_p2p();
-            let committee = load_committee();
+            let committee = vault_committee();
             let keys: Vec<[u8; 32]> = committee.iter().map(cov::xonly).collect();
             let c = connect(&o).await;
             let now = daa_now(&c).await;

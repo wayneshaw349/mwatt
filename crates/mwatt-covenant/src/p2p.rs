@@ -28,7 +28,7 @@
 //!   last output, gaining at least the fee. (For this path the `keys` push carries the new holder's key
 //!   and `r` the units moved.)
 //! * **5 late settle** (open or closing), after CLTV(ENDS + 24 h): like settle, but only
-//!   `FALLBACK_QUORUM` (33 of 64) signatures are needed, so a handful of nodes refusing to sign can't
+//!   `FALLBACK_QUORUM` (7 of 13) signatures are needed, so a handful of nodes refusing to sign can't
 //!   freeze the vault.
 //! * **6 mutual** (any state, any time): the holder **and** the miner both sign, and the outputs are
 //!   whatever they agreed. No oracle at all. (The `keys` push carries the miner's signature.)
@@ -55,7 +55,7 @@ pub const PATH_MUTUAL: i64 = 6;
 /// If a vault still hasn't settled this long after its end (24 hours), it can settle with only a
 /// simple majority of the committee signing, so a few striking nodes can't freeze it.
 pub const FALLBACK_DELAY: i64 = 24 * 3600 * 10;
-pub const FALLBACK_QUORUM: i64 = 33;
+pub const FALLBACK_QUORUM: i64 = 7;
 /// The usage fee rises one tenth per this many units moved (100 M-watt).
 pub const FEE_STEP_UNITS: i64 = 100_000;
 pub const WHO_HOLDER: i64 = 0;
@@ -63,8 +63,8 @@ pub const WHO_MINER: i64 = 1;
 pub const STATE_OPEN: i64 = 0;
 pub const STATE_CLOSING: i64 = 1;
 /// Committee size (slots) and how many signed prices a spend needs.
-pub const COMMITTEE: usize = 64;
-pub const QUORUM: i64 = 56;
+pub const COMMITTEE: usize = 13;
+pub const QUORUM: i64 = 11;
 /// Largest network fee the miner's remainder may cover, in sompi.
 pub const FEE_MAX: i64 = 10_000_000;
 /// How long a started early close can be challenged: 10 minutes of DAA score.

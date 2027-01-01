@@ -441,6 +441,17 @@ and receives part of the seller's vault in one transaction through the existing 
 split before signing). Atomic, no pool, no server, no covenant change. The legacy multi vault also
 got the overflow-safe owed (capped at the vault).
 
+13-node committees (after the first testnet settle was refused): Kaspa nodes do not relay an
+input whose redeem script holds more than 15 signature checks, counted statically
+(`p2sh_sig_scanner`, from-stack checks included). The 64-slot vault had 66, so every path was
+non-standard. Each vault is now priced by **13 nodes picked from the staked registry** at mint:
+11 of 13 settle on time, 7 of 13 after 24 h; 13 + holder + miner = exactly 15 (a test guards it).
+The pick is commit-reveal: the wallet commits to a nonce, the miner bot reveals its own, the
+wallet reveals, and the mix selects 13 distinct registry nodes; both check it, the vault stores
+the committee hash. Capture needs 6 liars in one vault's 13; with random picks, if 10% of the
+registry lies a given vault has a 0.09% chance of that (20%: 3%). Upgrade path: a threshold
+signature from 64+ nodes (one check on chain).
+
 Build list: (1) peer-to-peer mint flow (miner co-signs through the offer's miner path; bot and
 CLI), (2) stake registry, (3) settlement from 48-of-64 node signatures with the trimmed mean,
 (4) challenge-window early close, with early close, challenge and settlement limited to the

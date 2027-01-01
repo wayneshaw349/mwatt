@@ -1714,7 +1714,9 @@ mod lifecycle_tests {
             TransactionOutpoint::new(Hash::from_bytes([3; 32]), 0),
             UtxoEntry::new(500 * KAS, offer_spk_of(&miner, 2_133, &t), 5, false, None),
         );
-        let committee: Vec<[u8; 32]> = (0..64).map(|i| xonly(&key(100 + i as u8))).collect();
+        let committee: Vec<[u8; 32]> = (0..mwatt_covenant::p2p::COMMITTEE)
+            .map(|i| xonly(&key(100 + i as u8)))
+            .collect();
         let vault = P2pVault {
             units: 100_000,
             kwh_micro_usd: 45_000,
@@ -2149,6 +2151,44 @@ mod lifecycle_tests {
 // ======================= peer-to-peer vault: spend builders =======================
 
 use mwatt_covenant::p2p::{self as p2pv, P2pVault};
+
+/// Commit-reveal committee pick. The wallet sends `commit(user_nonce)` first, the miner bot then
+/// reveals its nonce, then the wallet reveals; `mix` of the two picks the vault's nodes, so
+/// neither side can steer which nodes price its vault.
+pub fn commit(nonce: &[u8; 32]) -> [u8; 32] {
+    let h = blake2b_simd::Params::new().hash_length(32).hash(nonce);
+    h.as_bytes().try_into().unwrap()
+}
+pub fn mix(user_nonce: &[u8; 32], miner_nonce: &[u8; 32]) -> [u8; 32] {
+    let mut b = user_nonce.to_vec();
+    b.extend_from_slice(miner_nonce);
+    commit(
+        &blake2b_simd::Params::new()
+            .hash_length(32)
+            .hash(&b)
+            .as_bytes()
+            .try_into()
+            .unwrap(),
+    )
+}
+/// `COMMITTEE` distinct registry indices (out of `registry_len`) from `seed`, in pick order.
+pub fn pick_committee(registry_len: usize, seed: &[u8; 32]) -> Vec<usize> {
+    assert!(registry_len >= mwatt_covenant::p2p::COMMITTEE);
+    let mut out = Vec::new();
+    let mut ctr: u64 = 0;
+    while out.len() < mwatt_covenant::p2p::COMMITTEE {
+        let mut b = seed.to_vec();
+        b.extend_from_slice(&ctr.to_le_bytes());
+        let h = blake2b_simd::Params::new().hash_length(32).hash(&b);
+        let i = (u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap()) % registry_len as u64)
+            as usize;
+        if !out.contains(&i) {
+            out.push(i);
+        }
+        ctr += 1;
+    }
+    out
+}
 
 /// One node's signed price: (committee slot, price in sompi per USD, signature).
 pub type Report = (usize, i64, [u8; 64]);
@@ -2613,6 +2653,50 @@ pub fn trade_accept(
     Ok(mtx.tx)
 }
 
+/// Mutual exit: holder and miner both sign a split at `price` (the holder gets what they are owed
+/// at that price, the miner the rest). No committee, so it always fits the 15 signature-operation
+/// standard limit. On testnet you are both, so one key signs twice.
+pub fn build_p2p_mutual(
+    holder: &Keypair,
+    miner: &Keypair,
+    vault: &P2pVault,
+    vault_utxo: &Utxo,
+    price: i64,
+) -> Result<Transaction, String> {
+    if xonly(holder) != vault.holder_key || xonly(miner) != vault.miner_key {
+        return Err("the holder and the miner of this vault must both sign".into());
+    }
+    let amt = vault_utxo.1.amount;
+    let owed = (p2pv::owed_at(vault, price).max(0) as u64).min(amt);
+    let (tx, entries) = build_p2p_spend(
+        holder,
+        vault,
+        vault_utxo,
+        |sig| p2pv::mutual_pushes(sig, sig, p2pv::WHO_HOLDER),
+        &[],
+        None,
+        0,
+        |fee, _| {
+            let mut o = vec![p2pk_out(&vault.holder_key, owed)];
+            let rest = amt.saturating_sub(owed).saturating_sub(fee);
+            if rest > 0 {
+                o.push(p2pk_out(&vault.miner_key, rest));
+            }
+            o
+        },
+    )?;
+    let mut mtx = MutableTransaction::with_entries(tx, entries);
+    let h = sign_input(&mtx, 0, holder);
+    let m = sign_input(&mtx, 0, miner);
+    mtx.tx.inputs[0].signature_script = pay_to_script_hash_signature_script(
+        p2pv::p2p_redeem(vault),
+        p2pv::mutual_pushes(&h, &m, p2pv::WHO_HOLDER),
+    )
+    .unwrap();
+    mtx.tx.finalize();
+    Ok(mtx.tx)
+}
+
 #[cfg(test)]
 mod p2p_flow_tests {
     use super::*;
@@ -2692,7 +2776,9 @@ mod p2p_flow_tests {
     /// Mint peer to peer at an agreed price, the way the miner bot would accept it.
     fn minted() -> World {
         let (user, friend, miner) = (key(8), key(9), key(7));
-        let committee: Vec<Keypair> = (0..64).map(|i| key(100 + i as u8)).collect();
+        let committee: Vec<Keypair> = (0..mwatt_covenant::p2p::COMMITTEE)
+            .map(|i| key(100 + i as u8))
+            .collect();
         let keys: Vec<[u8; 32]> = committee.iter().map(xonly).collect();
         let oracles: Vec<[u8; 32]> = (1..=5).map(|i| xonly(&key(40 + i))).collect();
         let t = offer_template(&miner, &oracles, [9u8; 32]);
@@ -2793,7 +2879,7 @@ mod p2p_flow_tests {
         assert_eq!(verify(&tx, &e), Ok(()));
         let mine = mine.unwrap();
         // term over: nodes sign the end round; each holder settles their own vault
-        let reports = committee_reports(&w.committee, w.vault.ends_at, w.price, 56);
+        let reports = committee_reports(&w.committee, w.vault.ends_at, w.price, 11);
         for (v, utxo, who) in [
             (theirs, at(&tx, 0, None), &w.friend),
             (mine, at(&tx, 1, None), &w.user),
@@ -2894,10 +2980,38 @@ mod p2p_flow_tests {
     }
 
     #[test]
+    fn mutual_exit_works_and_fits_the_standard_limit() {
+        let w = minted();
+        let tx = build_p2p_mutual(&w.user, &w.miner, &w.vault, &w.vault_utxo, w.price).unwrap();
+        assert_eq!(verify(&tx, &[w.vault_utxo.1.clone()]), Ok(()));
+        // compute budget well under 15 signature operations (150)
+        assert!(
+            tx.inputs[0].compute_commit.allowed_script_units()
+                <= kaspa_consensus_core::mass::ScriptUnits(1_500_000)
+        );
+        assert!(build_p2p_mutual(&w.user, &w.user, &w.vault, &w.vault_utxo, w.price).is_err());
+    }
+
+    #[test]
+    fn committee_pick_is_fair_and_repeatable() {
+        let (u, m) = ([1u8; 32], [2u8; 32]);
+        let a = pick_committee(64, &mix(&u, &m));
+        assert_eq!(a.len(), mwatt_covenant::p2p::COMMITTEE);
+        assert_eq!(a, pick_committee(64, &mix(&u, &m))); // both sides get the same 13
+        let mut d = a.clone();
+        d.sort();
+        d.dedup();
+        assert_eq!(d.len(), a.len()); // no node twice
+        assert_ne!(a, pick_committee(64, &mix(&u, &[3u8; 32]))); // the miner's nonce matters
+        assert_ne!(a, pick_committee(64, &mix(&[4u8; 32], &m))); // and the user's
+        assert_ne!(commit(&u), u);
+    }
+
+    #[test]
     fn bots_fall_back_to_late_settle_when_nodes_strike() {
         let w = minted();
-        // only 40 of 64 nodes answer: the builder uses the 24-hour path with 33+
-        let r = committee_reports(&w.committee, w.vault.ends_at, w.price, 40);
+        // only 9 of 13 nodes answer: the builder uses the 24-hour path with 7+
+        let r = committee_reports(&w.committee, w.vault.ends_at, w.price, 9);
         let (tx, e) =
             build_p2p_payout(&w.user, &w.vault, &w.vault_utxo, &r, &w.keys, false).unwrap();
         assert_eq!(
@@ -2905,8 +3019,8 @@ mod p2p_flow_tests {
             (w.vault.ends_at + mwatt_covenant::p2p::FALLBACK_DELAY) as u64
         );
         assert_eq!(verify(&tx, &e), Ok(()));
-        // 32 answer: refused with a clear reason, nothing built
-        let r = committee_reports(&w.committee, w.vault.ends_at, w.price, 32);
+        // 6 answer: refused with a clear reason, nothing built
+        let r = committee_reports(&w.committee, w.vault.ends_at, w.price, 6);
         assert!(build_p2p_payout(&w.user, &w.vault, &w.vault_utxo, &r, &w.keys, false).is_err());
     }
 
@@ -2919,7 +3033,7 @@ mod p2p_flow_tests {
             &w.user,
             &w.vault,
             &w.vault_utxo,
-            &committee_reports(&w.committee, r1, dip, 56),
+            &committee_reports(&w.committee, r1, dip, 11),
             &w.keys,
             r1,
             &[coin(&w.user, 2, 10)],
@@ -2932,7 +3046,7 @@ mod p2p_flow_tests {
             &w.miner,
             &closing,
             &at(&tx, 0, None),
-            &committee_reports(&w.committee, r2, w.price, 56),
+            &committee_reports(&w.committee, r2, w.price, 11),
             &w.keys,
             r2,
             &[coin(&w.miner, 3, 10)],
@@ -2945,7 +3059,7 @@ mod p2p_flow_tests {
             &w.user,
             &open,
             &at(&tx2, 0, None),
-            &committee_reports(&w.committee, r3, dip, 56),
+            &committee_reports(&w.committee, r3, dip, 11),
             &w.keys,
             r3,
             &[coin(&w.user, 4, 10)],

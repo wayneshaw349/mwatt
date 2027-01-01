@@ -1,7 +1,7 @@
 //! The always-running bots. Decision logic here is pure and tested; the loops in main.rs only
 //! fetch, call these, and submit.
 //!
-//! - **Node signer**: samples KAS/USDT from several exchanges every minute, keeps a 5-minute
+//! - **Node signer** (one of the registry's staked nodes; each vault uses 13 of them): samples KAS/USDT from several exchanges every minute, keeps a 5-minute
 //!   average of the cross-exchange median, logs it by DAA score, and serves signed reports for
 //!   any past round. The same round always gets the same price (read from the log), so a node can
 //!   never sign two prices for one round.
@@ -115,23 +115,30 @@ pub fn report_line(index: usize, key: &Keypair, round: i64, price: i64) -> Strin
     format!("{index} {round} {price} {}", hex::encode(sig.serialize()))
 }
 
-/// Check a line a node served: right node, right round, valid signature.
-pub fn parse_report(line: &str, keys: &[[u8; 32]], round: i64) -> Option<crate::cov::Report> {
+/// Check a line a node served: `index` is the node's place in the registry; it counts only if
+/// that node is one of this vault's `members`, for the right round, with a valid signature.
+pub fn parse_report(
+    line: &str,
+    members: &[usize],
+    keys: &[[u8; 32]],
+    round: i64,
+) -> Option<crate::cov::Report> {
     let mut it = line.split_whitespace();
     let i: usize = it.next()?.parse().ok()?;
     let r: i64 = it.next()?.parse().ok()?;
     let p: i64 = it.next()?.parse().ok()?;
     let s: [u8; 64] = hex::decode(it.next()?).ok()?.try_into().ok()?;
-    if r != round || p <= 0 || i >= keys.len() {
+    let slot = members.iter().position(|&m| m == i)?;
+    if r != round || p <= 0 || slot >= keys.len() {
         return None;
     }
-    let pk = XOnlyPublicKey::from_slice(&keys[i]).ok()?;
+    let pk = XOnlyPublicKey::from_slice(&keys[slot]).ok()?;
     let sig = Signature::from_slice(&s).ok()?;
     let m = Message::from_digest(p2pv::node_message(round, p));
     Secp256k1::verification_only()
         .verify_schnorr(&sig, &m, &pk)
         .ok()?;
-    Some((i, p, s))
+    Some((slot, p, s))
 }
 
 /// Keep one report per node, sort low to high (the covenant's order), and cap at the committee.
@@ -265,22 +272,32 @@ pub fn fetch_exchanges() -> Vec<(&'static str, f64)> {
         .collect()
 }
 
-/// Ask every node in the list for its signed report for `round`. List lines: `<index> <url>`.
-pub fn fetch_reports(nodes: &str, keys: &[[u8; 32]], round: i64) -> Vec<crate::cov::Report> {
+/// Ask this vault's nodes for their signed report for `round`. List lines: `<index> <url> ...`.
+pub fn fetch_reports(
+    nodes: &str,
+    members: &[usize],
+    keys: &[[u8; 32]],
+    round: i64,
+) -> Vec<crate::cov::Report> {
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(3))
         .build();
     let got = nodes
         .lines()
         .filter_map(|l| {
-            let url = l.split_whitespace().nth(1)?;
+            let mut f = l.split_whitespace();
+            let i: usize = f.next()?.parse().ok()?;
+            if !members.contains(&i) {
+                return None;
+            }
+            let url = f.next()?;
             let body = agent
                 .get(&format!("{}/r/{round}", url.trim_end_matches('/')))
                 .call()
                 .ok()?
                 .into_string()
                 .ok()?;
-            parse_report(body.trim(), keys, round)
+            parse_report(body.trim(), members, keys, round)
         })
         .collect();
     assemble(got)
@@ -335,15 +352,18 @@ mod tests {
     fn reports_round_trip_and_forgeries_fail() {
         let ks: Vec<Keypair> = (0..4).map(key).collect();
         let keys: Vec<[u8; 32]> = ks.iter().map(xonly).collect();
-        let line = report_line(2, &ks[2], 600, P);
+        // this vault's committee is registry nodes 40, 7, 22, 9 (slots 0..3)
+        let members = [40, 7, 22, 9];
+        let line = report_line(22, &ks[2], 600, P);
         assert_eq!(
-            parse_report(&line, &keys, 600).map(|r| (r.0, r.1)),
+            parse_report(&line, &members, &keys, 600).map(|r| (r.0, r.1)),
             Some((2, P))
         );
-        assert!(parse_report(&line, &keys, 1200).is_none()); // wrong round
-        assert!(parse_report(&report_line(1, &ks[2], 600, P), &keys, 600).is_none()); // claims another node
+        assert!(parse_report(&line, &members, &keys, 1200).is_none()); // wrong round
+        assert!(parse_report(&report_line(7, &ks[2], 600, P), &members, &keys, 600).is_none()); // claims another node
+        assert!(parse_report(&report_line(5, &ks[2], 600, P), &members, &keys, 600).is_none()); // not in this committee
         let tampered = line.replace(&P.to_string(), &(P + 1).to_string());
-        assert!(parse_report(&tampered, &keys, 600).is_none());
+        assert!(parse_report(&tampered, &members, &keys, 600).is_none());
     }
 
     #[test]
