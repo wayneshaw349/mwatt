@@ -433,6 +433,14 @@ a 5-minute average (was 30), so a close in a fast crash is priced near the real 
 -60% in an hour pays $89.88 (was $64.82); flash -40% that stays pays $91.69 (was $83.30); normal
 days unchanged.
 
+Trading with P2P vaults: the constant-product pool does not port. P2P vaults are separate
+agreements (each with its own miner, end time and a key as holder) that expire daily, so they are
+not one fungible token a pool could hold. Replaced by **peer-to-peer trades**: the buyer pays KAS
+and receives part of the seller's vault in one transaction through the existing transfer path
+(`trade_propose` by the buyer, `trade_accept` by the seller, who checks the payment and the vault
+split before signing). Atomic, no pool, no server, no covenant change. The legacy multi vault also
+got the overflow-safe owed (capped at the vault).
+
 Build list: (1) peer-to-peer mint flow (miner co-signs through the offer's miner path; bot and
 CLI), (2) stake registry, (3) settlement from 48-of-64 node signatures with the trimmed mean,
 (4) challenge-window early close, with early close, challenge and settlement limited to the

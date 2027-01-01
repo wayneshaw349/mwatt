@@ -2466,6 +2466,153 @@ pub fn build_p2p_transfer(
     Ok((tx, e, theirs, mine))
 }
 
+/// Peer-to-peer trade, the replacement for the pool with P2P vaults: the buyer pays `price`
+/// sompi to the seller and receives `units` of the seller's vault, in ONE transaction, so neither
+/// side can take without giving. No pool, no server. The buyer pays the usage fee and network fee.
+///
+/// Two steps on two devices: [`trade_propose`] (buyer builds it and signs their coins) then
+/// [`trade_accept`] (seller checks the payment and signs the vault). Both sign the whole
+/// transaction, so changing anything after either signs breaks it.
+pub fn trade_propose(
+    buyer: &Keypair,
+    vault: &P2pVault,
+    vault_utxo: &Utxo,
+    units: i64,
+    price: u64,
+    buyer_coins: &[Utxo],
+    feebox_utxo: &Utxo,
+) -> Result<(Transaction, Vec<UtxoEntry>), String> {
+    if units <= 0 || units > vault.units {
+        return Err("buy between 0 and all of the vault's units".into());
+    }
+    let to = xonly(buyer);
+    let amt = vault_utxo.1.amount;
+    let share = amt * units as u64 / vault.units as u64;
+    let theirs = vault.part(units, to);
+    let rest = (units < vault.units).then(|| vault.part(vault.units - units, vault.holder_key));
+    let fee_u = p2pv::usage_fee(vault, units) as u64;
+    let (pay, _) = pick(buyer_coins, price + fee_u + 200_000_000)?;
+    let redeem = p2pv::p2p_redeem(vault);
+    let placeholder =
+        pay_to_script_hash_signature_script(redeem, p2pv::transfer_pushes(&to, units, &[0u8; 65]))
+            .unwrap();
+    let budget = p2pv::settle_budget(&placeholder);
+    let fb_sig = pay_to_script_hash_signature_script(
+        feebox::feebox_redeem(&vault.miner_key),
+        feebox::deposit_pushes(),
+    )
+    .unwrap();
+    with_fee(|fee| {
+        let mut inputs = vec![TransactionInput::new_with_compute_budget(
+            vault_utxo.0,
+            placeholder.clone(),
+            u64::MAX - 1,
+            budget,
+        )];
+        let mut entries = vec![vault_utxo.1.clone()];
+        for u in &pay {
+            inputs.push(TransactionInput::new_with_compute_budget(
+                u.0,
+                vec![],
+                u64::MAX - 1,
+                exec::budget(&p2pk_placeholder()),
+            ));
+            entries.push(u.1.clone());
+        }
+        inputs.push(TransactionInput::new_with_compute_budget(
+            feebox_utxo.0,
+            fb_sig.clone(),
+            u64::MAX - 1,
+            exec::budget(&fb_sig),
+        ));
+        entries.push(feebox_utxo.1.clone());
+        let paid: u64 = pay.iter().map(|u| u.1.amount).sum();
+        let mut outputs = vec![TransactionOutput::new(share, p2pv::p2p_spk(&theirs))];
+        if let Some(r) = &rest {
+            outputs.push(TransactionOutput::new(amt - share, p2pv::p2p_spk(r)));
+        }
+        outputs.push(p2pk_out(&vault.holder_key, price));
+        outputs.extend(change_out(buyer, paid, price + fee_u + fee));
+        outputs.push(TransactionOutput::new(
+            feebox_utxo.1.amount + fee_u,
+            feebox_utxo.1.script_public_key.clone(),
+        ));
+        let tx = Transaction::new(
+            TX_VERSION_TOCCATA,
+            inputs,
+            outputs,
+            0,
+            SUBNETWORK_ID_NATIVE,
+            0,
+            vec![],
+        );
+        let mut mtx = MutableTransaction::with_entries(tx, entries.clone());
+        let idx: Vec<usize> = (1..=pay.len()).collect();
+        sign_p2pk(&mut mtx, buyer, &idx);
+        Ok((mtx.tx, entries))
+    })
+}
+
+/// The seller's side: refuse unless the transaction gives `to` exactly `units` of the vault (no
+/// more than `max_units`), keeps the rest of the vault with the seller, and pays the seller at
+/// least `min_price`; then sign the vault input.
+#[allow(clippy::too_many_arguments)]
+pub fn trade_accept(
+    seller: &Keypair,
+    vault: &P2pVault,
+    tx: Transaction,
+    entries: Vec<UtxoEntry>,
+    to: [u8; 32],
+    units: i64,
+    min_price: u64,
+    max_units: i64,
+) -> Result<Transaction, String> {
+    if xonly(seller) != vault.holder_key {
+        return Err("only the vault's holder can sell".into());
+    }
+    if units <= 0 || units > max_units || units > vault.units {
+        return Err(format!("asks for {units} units; you offered {max_units}"));
+    }
+    let amt = entries[0].amount;
+    let share = amt * units as u64 / vault.units as u64;
+    let o = &tx.outputs;
+    if o.first()
+        != Some(&TransactionOutput::new(
+            share,
+            p2pv::p2p_spk(&vault.part(units, to)),
+        ))
+    {
+        return Err("output 0 is not the buyer's part of your vault".into());
+    }
+    if units < vault.units
+        && o.get(1)
+            != Some(&TransactionOutput::new(
+                amt - share,
+                p2pv::p2p_spk(&vault.part(vault.units - units, vault.holder_key)),
+            ))
+    {
+        return Err("the rest of the vault does not come back to you".into());
+    }
+    let me = p2pv::p2pk_spk(&vault.holder_key);
+    let paid: u64 = o
+        .iter()
+        .filter(|x| x.script_public_key == me)
+        .map(|x| x.value)
+        .sum();
+    if paid < min_price {
+        return Err(format!("pays {paid} sompi; you asked {min_price}"));
+    }
+    let mut mtx = MutableTransaction::with_entries(tx, entries);
+    let sig = sign_input(&mtx, 0, seller);
+    mtx.tx.inputs[0].signature_script = pay_to_script_hash_signature_script(
+        p2pv::p2p_redeem(vault),
+        p2pv::transfer_pushes(&to, units, &sig),
+    )
+    .unwrap();
+    mtx.tx.finalize();
+    Ok(mtx.tx)
+}
+
 #[cfg(test)]
 mod p2p_flow_tests {
     use super::*;
@@ -2658,6 +2805,85 @@ mod p2p_flow_tests {
                 mwatt_covenant::p2p::p2pk_spk(&xonly(who))
             );
         }
+    }
+
+    #[test]
+    fn peer_to_peer_trade_is_atomic_and_the_seller_is_protected() {
+        let w = minted();
+        let fb = (
+            TransactionOutpoint::new(Hash::from_bytes([5; 32]), 0),
+            UtxoEntry::new(
+                100_000_000,
+                feebox::feebox_spk(&w.vault.miner_key),
+                5,
+                false,
+                None,
+            ),
+        );
+        let price = 3 * 100_000_000; // 3 KAS for 40 M-watt
+        let buyer_coins = [coin(&w.friend, 3, 20)];
+        let (tx, e) = trade_propose(
+            &w.friend,
+            &w.vault,
+            &w.vault_utxo,
+            40_000,
+            price,
+            &buyer_coins,
+            &fb,
+        )
+        .unwrap();
+        let to = xonly(&w.friend);
+        let signed = trade_accept(
+            &w.user,
+            &w.vault,
+            tx.clone(),
+            e.clone(),
+            to,
+            40_000,
+            price,
+            40_000,
+        )
+        .unwrap();
+        assert_eq!(verify(&signed, &e), Ok(()));
+        // the seller refuses: too little KAS, more units than offered, or not their vault
+        assert!(trade_accept(
+            &w.user,
+            &w.vault,
+            tx.clone(),
+            e.clone(),
+            to,
+            40_000,
+            price + 1,
+            40_000
+        )
+        .is_err());
+        assert!(trade_accept(
+            &w.user,
+            &w.vault,
+            tx.clone(),
+            e.clone(),
+            to,
+            40_000,
+            price,
+            30_000
+        )
+        .is_err());
+        assert!(trade_accept(
+            &w.friend,
+            &w.vault,
+            tx.clone(),
+            e.clone(),
+            to,
+            40_000,
+            price,
+            40_000
+        )
+        .is_err());
+        // the buyer cannot cut the payment after the seller signs: the signatures break
+        let mut cheat = signed.clone();
+        let pay_i = cheat.outputs.iter().position(|o| o.value == price).unwrap();
+        cheat.outputs[pay_i].value = 1;
+        assert!(verify(&cheat, &e).is_err());
     }
 
     #[test]
