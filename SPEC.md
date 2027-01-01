@@ -370,6 +370,15 @@ Who may act (only the two parties; the covenant decides):
 - Risk accepted: if both parties are offline during a crash, no one closes at 110%. The miner has
   the strongest reason to keep his bot running (his backing is what is lost first).
 
+Built: **settlement from node signatures** (`mwatt-covenant::p2p`, tests/p2p.rs, 12 tests). The vault
+holds the committee hash fixed at mint; the holder or the miner settles after CLTV(ends) with the
+64 keys and at least 48 signed prices sorted low to high; the covenant checks every signature,
+refuses a reused slot or an unsorted list, drops 12.5% each side, averages, and pays the holder
+first. Measured: 48 signatures = mass 66,860 (0.074 KAS), 64 = mass 83,981 (0.092 KAS), under
+the 100,000 limit. Cherry-picking: with quorum 48 the settler could pick the 48 friendliest of
+64 honest prices and move the price about 0.07% (56: 0.04%, 64: 0); raising the quorum trades
+that for needing more nodes online.
+
 Build list: (1) peer-to-peer mint flow (miner co-signs through the offer's miner path; bot and
 CLI), (2) stake registry, (3) settlement from 48-of-64 node signatures with the trimmed mean,
 (4) challenge-window early close, with early close, challenge and settlement limited to the
