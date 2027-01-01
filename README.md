@@ -164,3 +164,15 @@ send:    mwatt-net p2p-send <address> <mwatt>  then the recipient runs  mwatt-ne
 
 Buy side = miner offers (mint at the cheapest quote); sell side = listed vaults. Partial fills keep
 the rest listed at the same price. No pool, no exchange, and the price can't be changed by a buyer.
+
+### Order-book indexer
+
+```
+mwatt-net book-serve 8170                      # anyone can run one; in memory, re-checks every listing on chain every 30 s
+mwatt-net book-post http://host:8170           # post your listing (after p2p-list)
+mwatt-net book http://host:8170                # live listings, cheapest first (re-checked on chain by your own wallet)
+mwatt-net book-take http://host:8170 2         # pick the cheapest listing with 2+ M-watt, then p2p-take it
+```
+
+The indexer only helps wallets find listings. It holds no KAS, saves nothing, and can't fake a
+listing: a listing counts only if its vault is on chain with exactly those terms.

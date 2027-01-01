@@ -22,6 +22,8 @@
 //!   mwatt-net p2p-list <kas> | p2p-unlist  list your vault for sale on chain (anyone can take it)
 //!   mwatt-net p2p-take <file> <mwatt>  buy part or all of a listing; the seller is paid by the covenant
 //!   mwatt-net p2p-receive <file>        load a vault sent to you (or what is left of your listing)
+//!   mwatt-net book-serve [port]        run an order-book indexer (in memory, checks every listing on chain)
+//!   mwatt-net book <url> | book-post <url> | book-take <url> <mwatt>   read it, post your listing, pick the cheapest
 //!   mwatt-net p2p-settle <kas_usd>      after the term: 11 of the vault's 13 nodes sign, pay out at the median
 //!   mwatt-net p2p-close <kas_usd>       start an early close (the median must show backing <= 110%)
 //!   mwatt-net p2p-challenge <kas_usd>   cancel a started close with a newer round above 110%
@@ -815,6 +817,109 @@ fn read_vault_file(path: &str) -> (mwatt_covenant::p2p::P2pVault, cov::Utxo) {
         UtxoEntry::new(n(2), mwatt_covenant::p2p::p2p_spk(&v), 0, false, None),
     );
     (v, u)
+}
+
+/// Is this listing really on chain, unspent, with exactly these terms?
+async fn listing_is_live(c: &KaspaRpcClient, o: &Opts, line: &str) -> bool {
+    let f: Vec<&str> = line.split_whitespace().collect();
+    if f.len() != 15 {
+        return false;
+    }
+    let (Ok(idx), Ok(kas), Ok(ask)) = (
+        f[1].parse::<u32>(),
+        f[2].parse::<u64>(),
+        f[3].parse::<i64>(),
+    ) else {
+        return false;
+    };
+    let mut v = vault_from(&f[4..]);
+    v.ask = ask;
+    let spk = mwatt_covenant::p2p::p2p_spk(&v);
+    let prefix = if o.net == 10 || o.net == 12 {
+        Prefix::Testnet
+    } else {
+        Prefix::Mainnet
+    };
+    let a = Address::new(prefix, Version::ScriptHash, &spk.script()[2..34]);
+    let id = f[0];
+    utxos_of(c, &a).await.iter().any(|u| {
+        hex::encode(u.0.transaction_id.as_bytes()) == id
+            && u.0.index == idx
+            && u.1.amount == kas
+            && u.1.script_public_key == spk
+    })
+}
+
+/// The order-book indexer: holds listings in memory, accepts new ones only if they are on chain,
+/// re-checks them every 30 s, and serves the live ones cheapest first. Saves nothing; touches no KAS.
+async fn book_serve(o: &Opts, port: u16) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::{Arc, Mutex};
+    let book: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+    let inbox: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+    let (b2, i2) = (book.clone(), inbox.clone());
+    let listener = std::net::TcpListener::bind(("0.0.0.0", port))
+        .unwrap_or_else(|e| die(&format!("port {port}: {e}")));
+    std::thread::spawn(move || {
+        for s in listener.incoming().flatten() {
+            let mut r = BufReader::new(&s);
+            let mut first = String::new();
+            let _ = r.read_line(&mut first);
+            let mut len = 0usize;
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let body = if first.starts_with("POST /list") {
+                let mut buf = vec![0u8; len.min(4096)];
+                let _ = r.read_exact(&mut buf);
+                if let Ok(t) = String::from_utf8(buf) {
+                    i2.lock().unwrap().push(t.trim().to_string());
+                }
+                "queued - checked on chain within 30 s\n".to_string()
+            } else {
+                let lines = b2.lock().unwrap().join("\n");
+                bots::sort_book(&lines)
+                    .into_iter()
+                    .map(|x| x.1 + "\n")
+                    .collect()
+            };
+            let _ = write!(
+                &s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let c = connect(o).await;
+    println!("order book on port {port}: POST /list to add a listing, GET /book to read. Ctrl+C stops it.");
+    loop {
+        let new: Vec<String> = std::mem::take(&mut *inbox.lock().unwrap());
+        let mut all: Vec<String> = book.lock().unwrap().clone();
+        all.extend(new);
+        let mut live = vec![];
+        for l in all {
+            if !live.contains(&l) && listing_is_live(&c, o, &l).await {
+                live.push(l);
+            }
+        }
+        println!("{} live listings", live.len());
+        *book.lock().unwrap() = live;
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    }
+}
+
+fn book_get(url: &str) -> String {
+    ureq::get(&format!("{}/book", url.trim_end_matches('/')))
+        .call()
+        .ok()
+        .and_then(|r| r.into_string().ok())
+        .unwrap_or_else(|| die("cannot reach the order book"))
 }
 
 async fn daa_now(c: &KaspaRpcClient) -> i64 {
@@ -2369,6 +2474,78 @@ async fn main() {
                 "closed by mutual agreement - holder {:.4} KAS - tx {id}",
                 tx.outputs[0].value as f64 / 1e8
             );
+        }
+        Some("book-serve") => {
+            let port: u16 = o.args.get(1).and_then(|x| x.parse().ok()).unwrap_or(8170);
+            book_serve(&o, port).await
+        }
+        Some("book") => {
+            // show the live listings, cheapest first (each re-checked on chain here)
+            let url = o
+                .args
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| die("book <order book url>"));
+            let text = tokio::task::spawn_blocking(move || book_get(&url))
+                .await
+                .unwrap_or_default();
+            let c = connect(&o).await;
+            for (ask, line) in bots::sort_book(&text) {
+                if listing_is_live(&c, &o, &line).await {
+                    let f: Vec<&str> = line.split_whitespace().collect();
+                    let units: f64 = f[4].parse().unwrap_or(0.0);
+                    println!(
+                        "{:>8.4} KAS per M-watt  {:>8.3} M-watt  vault {}:{}",
+                        ask as f64 / 1e8,
+                        units / 1000.0,
+                        &f[0][..12],
+                        f[1]
+                    );
+                }
+            }
+        }
+        Some("book-post") => {
+            // post this folder's listing to an order book
+            let url = o
+                .args
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| die("book-post <order book url>"));
+            let line = fs::read_to_string(LISTING_FILE)
+                .unwrap_or_else(|_| die("no listing here - run `p2p-list` first"));
+            let r = tokio::task::spawn_blocking(move || {
+                ureq::post(&format!("{}/list", url.trim_end_matches('/')))
+                    .send_string(line.trim())
+                    .ok()
+                    .and_then(|r| r.into_string().ok())
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| die("cannot reach the order book"));
+            print!("{r}");
+        }
+        Some("book-take") => {
+            // buy from the cheapest live listing in an order book
+            let usage = "book-take <order book url> <mwatt>";
+            let url = o.args.get(1).cloned().unwrap_or_else(|| die(usage));
+            let units = (f64_arg(&o, 2, usage) * 1000.0).round() as i64;
+            let text = tokio::task::spawn_blocking(move || book_get(&url))
+                .await
+                .unwrap_or_default();
+            let c = connect(&o).await;
+            let mut pick = None;
+            for (_, line) in bots::sort_book(&text) {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                if f[4].parse::<i64>().unwrap_or(0) >= units && listing_is_live(&c, &o, &line).await
+                {
+                    pick = Some(line);
+                    break;
+                }
+            }
+            let line = pick.unwrap_or_else(|| die("no live listing has that many M-watt"));
+            fs::write(LISTING_FILE, line + "\n").unwrap_or_else(|e| die(&format!("{e}")));
+            println!("cheapest live listing saved to {LISTING_FILE}; now run `p2p-take {LISTING_FILE} {}`", units as f64 / 1000.0);
         }
         Some("p2p-list") | Some("p2p-unlist") => {
             // holder: put the vault up for sale on chain at a price per M-watt (or take it down)

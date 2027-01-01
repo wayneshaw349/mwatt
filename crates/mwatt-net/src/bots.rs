@@ -303,6 +303,29 @@ pub fn fetch_reports(
     assemble(got)
 }
 
+/// An order-book entry: a vault file line (`<tx> <index> <kas> <ask> <vault fields>`).
+/// Returns (ask, line) for lines that look like listings (15 fields, ask > 0).
+pub fn book_entry(line: &str) -> Option<(i64, String)> {
+    let f: Vec<&str> = line.split_whitespace().collect();
+    if f.len() != 15 {
+        return None;
+    }
+    let ask: i64 = f[3].parse().ok()?;
+    (ask > 0).then(|| (ask, f.join(" ")))
+}
+
+/// The book, cheapest first, one entry per vault outpoint.
+pub fn sort_book(lines: &str) -> Vec<(i64, String)> {
+    let mut v: Vec<(i64, String)> = lines.lines().filter_map(book_entry).collect();
+    v.sort();
+    v.dedup_by(|a, b| {
+        a.1.split_whitespace()
+            .take(2)
+            .eq(b.1.split_whitespace().take(2))
+    });
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,6 +402,20 @@ mod tests {
             r.iter().map(|x| (x.0, x.1)).collect::<Vec<_>>(),
             vec![(1, 5), (2, 7), (3, 9)]
         );
+    }
+
+    #[test]
+    fn the_book_is_cheapest_first_and_ignores_junk() {
+        let vf = |tx: &str, ask: i64| format!("{tx} 0 100 {ask} 1 2 3 4 5 6 7 8 aa bb cc");
+        let text = format!(
+            "{}\n{}\nnot a listing\n{}\n{}",
+            vf("t1", 30),
+            vf("t2", 20),
+            vf("t3", 0),
+            vf("t1", 30)
+        );
+        let b = sort_book(&text);
+        assert_eq!(b.iter().map(|x| x.0).collect::<Vec<_>>(), vec![20, 30]);
     }
 
     #[test]
