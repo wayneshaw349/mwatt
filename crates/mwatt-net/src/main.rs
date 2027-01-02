@@ -828,8 +828,15 @@ async fn node_loop(o: &Opts, index: usize, port: u16) {
     )));
     let now_daa = Arc::new(Mutex::new(0i64));
     let (l2, n2) = (log.clone(), now_daa.clone());
-    let listener = std::net::TcpListener::bind(("0.0.0.0", port))
-        .unwrap_or_else(|e| die(&format!("port {port}: {e}")));
+    let listener = std::net::TcpListener::bind((
+        if std::env::var("MWATT_NODE_PUBLIC").is_ok() {
+            "0.0.0.0"
+        } else {
+            "127.0.0.1"
+        },
+        port,
+    ))
+    .unwrap_or_else(|e| die(&format!("port {port}: {e}")));
     std::thread::spawn(move || {
         for s in listener.incoming().flatten() {
             let mut line = String::new();
@@ -1029,8 +1036,15 @@ async fn book_serve(o: &Opts, port: u16) {
     let book: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
     let inbox: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
     let (b2, i2) = (book.clone(), inbox.clone());
-    let listener = std::net::TcpListener::bind(("0.0.0.0", port))
-        .unwrap_or_else(|e| die(&format!("port {port}: {e}")));
+    let listener = std::net::TcpListener::bind((
+        if std::env::var("MWATT_NODE_PUBLIC").is_ok() {
+            "0.0.0.0"
+        } else {
+            "127.0.0.1"
+        },
+        port,
+    ))
+    .unwrap_or_else(|e| die(&format!("port {port}: {e}")));
     std::thread::spawn(move || {
         for s in listener.incoming().flatten() {
             let mut r = BufReader::new(&s);
