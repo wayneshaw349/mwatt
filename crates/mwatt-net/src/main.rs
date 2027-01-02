@@ -35,6 +35,7 @@
 //!   mwatt-net watch [--local | --nodes f]      the holder's watcher: same, without challenging
 //!   mwatt-net prices                    what each exchange says KAS/USDT is now
 //!   mwatt-net oracles-keygen            make 5 testnet oracle keys (you act as all five)
+//!   mwatt-net kwh                       today's kWh price from the grid (NYISO day-ahead, public)
 //!   mwatt-net beacon-create <kas_usd>   put the price beacon on chain
 //!   mwatt-net beacon-update <kas_usd>   post a newer price (3 of 5 oracles sign)
 //!   mwatt-net beacon-show               what this folder's beacon holds
@@ -340,7 +341,16 @@ fn load_committee() -> Vec<Keypair> {
 }
 
 fn kas_price(o: &Opts, i: usize, usage: &str) -> i64 {
-    let usd = f64_arg(o, i, usage);
+    // "auto": the median of the exchanges right now (2% outliers dropped, at least 2 sources)
+    let usd = if o.args.get(i).map(|a| a == "auto").unwrap_or(false) {
+        let got: Vec<f64> = bots::fetch_exchanges().into_iter().map(|p| p.1).collect();
+        let m =
+            bots::exchange_median(&got).unwrap_or_else(|| die("fewer than 2 exchanges answered"));
+        println!("KAS price from {} exchanges: ${m:.6}", got.len());
+        m
+    } else {
+        f64_arg(o, i, usage)
+    };
     if usd <= 0.0 {
         die(usage);
     }
@@ -2144,6 +2154,18 @@ async fn main() {
                 .unwrap_or(8160 + i as u16);
             node_loop(&o, i, port).await
         }
+        Some("kwh") => {
+            match tokio::task::spawn_blocking(bots::fetch_kwh)
+                .await
+                .ok()
+                .flatten()
+            {
+                Some((d, k)) => {
+                    println!("NYISO day-ahead {d}: ${k:.5} per kWh (all zones, all hours)")
+                }
+                None => die("the grid price (NYISO) didn't answer"),
+            }
+        }
         Some("prices") => {
             for (n, p) in tokio::task::spawn_blocking(bots::fetch_exchanges)
                 .await
@@ -2208,9 +2230,16 @@ async fn main() {
             );
         }
         Some("p2p-mint") => {
-            let usage = "p2p-mint <mwatt> <kwh_usd> <kas_usd> [--miner-price <kas_usd>]";
+            let usage = "p2p-mint <mwatt> <kwh_usd|auto> <kas_usd|auto> [--miner-price <kas_usd>]";
             let mwatt = f64_arg(&o, 1, usage);
-            let kwh = f64_arg(&o, 2, usage);
+            let kwh = if o.args.get(2).map(|a| a == "auto").unwrap_or(false) {
+                let (d, k) = bots::fetch_kwh()
+                    .unwrap_or_else(|| die("the grid price (NYISO) didn't answer"));
+                println!("kWh price from the grid (NYISO day-ahead, {d}): ${k:.5}");
+                k
+            } else {
+                f64_arg(&o, 2, usage)
+            };
             let price = kas_price(&o, 3, usage);
             let miner_price = match o.args.iter().position(|a| a == "--miner-price") {
                 Some(i) => kas_price(&o, i + 1, usage),

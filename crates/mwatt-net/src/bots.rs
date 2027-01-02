@@ -282,6 +282,69 @@ pub fn fetch_exchanges() -> Vec<(&'static str, f64)> {
         .collect()
 }
 
+/// NYISO's public day-ahead zonal prices (no key, no account): one CSV per day, every zone, every
+/// hour, in $/MWh. URL convention: mis.nyiso.com/public/csv/damlbmp/YYYYMMDDdamlbmp_zone.csv
+pub fn nyiso_url(yyyymmdd: &str) -> String {
+    format!("https://mis.nyiso.com/public/csv/damlbmp/{yyyymmdd}damlbmp_zone.csv")
+}
+
+/// Average of the "LBMP ($/MWHr)" column over all zones and hours, as $ per kWh.
+pub fn parse_nyiso_kwh(csv: &str) -> Option<f64> {
+    let mut lines = csv.lines();
+    let head: Vec<String> = lines
+        .next()?
+        .split(',')
+        .map(|h| h.trim_matches('"').to_string())
+        .collect();
+    let col = head.iter().position(|h| h.starts_with("LBMP"))?;
+    let v: Vec<f64> = lines
+        .filter_map(|l| l.split(',').nth(col)?.trim_matches('"').parse().ok())
+        .collect();
+    if v.is_empty() {
+        return None;
+    }
+    Some(v.iter().sum::<f64>() / v.len() as f64 / 1000.0)
+}
+
+/// Today's day-ahead kWh price from the grid (tries today, then yesterday, US Eastern dates).
+pub fn fetch_kwh() -> Option<(String, f64)> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(10))
+        .build();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64
+        - 5 * 3600;
+    for back in 0..2 {
+        let d = ymd(now / 86_400 - back);
+        if let Some(p) = agent
+            .get(&nyiso_url(&d))
+            .call()
+            .ok()
+            .and_then(|r| r.into_string().ok())
+            .and_then(|b| parse_nyiso_kwh(&b))
+        {
+            return Some((d, p));
+        }
+    }
+    None
+}
+
+/// Days since 1970-01-01 to YYYYMMDD (civil calendar).
+pub fn ymd(days: i64) -> String {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}{m:02}{d:02}")
+}
+
 /// Ask this vault's nodes for their signed report for `round`. List lines: `<index> <url> ...`.
 pub fn fetch_reports(
     nodes: &str,
@@ -503,5 +566,25 @@ mod tests {
             Some(0.02512)
         );
         assert_eq!(read_price(r#"{"error":"x"}"#, &["price"]), None);
+    }
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::*;
+    #[test]
+    fn reads_nyiso_day_ahead_as_dollars_per_kwh() {
+        let csv = "\"Time Stamp\",\"Name\",\"PTID\",\"LBMP ($/MWHr)\",\"Marginal Cost Losses ($/MWHr)\",\"Marginal Cost Congestion ($/MWHr)\"\n\"01/01/2027 00:00\",\"CAPITL\",61757,40.00,1.2,0\n\"01/01/2027 00:00\",\"WEST\",61752,50.00,0.9,0\n";
+        assert!((parse_nyiso_kwh(csv).unwrap() - 0.045).abs() < 1e-9);
+        assert_eq!(parse_nyiso_kwh("junk"), None);
+    }
+    #[test]
+    fn dates() {
+        assert_eq!(ymd(0), "19700101");
+        assert_eq!(ymd(20_819), "20270101");
+        assert_eq!(
+            nyiso_url("20270101"),
+            "https://mis.nyiso.com/public/csv/damlbmp/20270101damlbmp_zone.csv"
+        );
     }
 }
