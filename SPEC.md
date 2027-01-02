@@ -499,6 +499,26 @@ reports (or the average of the two middle ones). Simulated with 48 reports: hone
 a 12.5% trim is already off by 1.2% at 10 liars. The design assumption is therefore "more than half
 the committee is honest", not "at most 12.5% liars".
 
+## 11k. Old beacon mint removed (credit: goonboycrypto)
+
+Offers used to have a **back** path: anyone could mint against a miner's offer with no miner
+signature, at the price in the shared oracle beacon. goonboycrypto found two holes in it:
+
+1. **Second beacon at genesis.** The beacon's "one in, one out" rule applies only when it is
+   spent, not when it is created, and offers checked only the covenant id. The beacon's creator
+   could create two copies under one id and keep one with an old price. (Kaspa's covenant id
+   hashes the genesis outpoint and the number of authorized outputs, so a single copy can be
+   proven off chain, but the offer script could not check that.)
+2. **Stale price, ended term.** The offer checked `D <= opened < ends <= D + 24h` against the
+   beacon's own DAA, not the chain's current time. Kaspa lock time is only a lower bound, so a
+   script cannot say "not after": if the oracles stalled, a mint could use the last price with a
+   term already over, picking against the miner with hindsight.
+
+Fix: the back path is deleted. An offer now has one path, the miner's signature, and every
+mint is `p2p-mint`, signed by both holder and miner; the miner's bot sets the term from live
+chain time and refuses a price more than 1% from its own. Test
+`nobody_can_mint_against_an_offer_without_the_miner`.
+
 ## 12. kWh price proof (v0, `mwatt-zk`) - research demo, do not deploy
 
 On 6 December 2026 the Ethereum Foundation advised that BN254 should be treated as insecure, and
