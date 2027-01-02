@@ -1080,6 +1080,9 @@ pub fn settle_budget(signature_script: &[u8]) -> u16 {
 
 /// The price the covenant computes from sorted prices (lowest first): the median.
 pub fn settle_price(sorted: &[i64]) -> i64 {
+    if sorted.is_empty() {
+        return 0; // no prices yet (callers check the count before paying out)
+    }
     crate::collector::median(sorted)
 }
 

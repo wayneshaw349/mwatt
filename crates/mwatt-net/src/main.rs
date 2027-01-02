@@ -623,7 +623,7 @@ async fn collect_round(
         println!(
             "  median of all {} so far: ${:.6}",
             next.tally.len(),
-            1e8 / next.tally_price() as f64
+            1e8 / next.tally_price().max(1) as f64
         );
         wait_for(c, &address_of(k), id).await;
     }
@@ -653,6 +653,22 @@ async fn p2p_act(
     let coins = utxos_of(c, &address_of(k)).await;
     let (tx, next, what) = match act {
         Settle => {
+            let need = if now >= v.ends_at + p2pv::FALLBACK_DELAY {
+                p2pv::FALLBACK_QUORUM
+            } else {
+                p2pv::QUORUM
+            };
+            if (v.tally.len() as i64) < need || v.tally_round != v.ends_at {
+                return Err(format!(
+                    "{} prices in for the term end; waiting for at least {} nodes",
+                    if v.tally_round == v.ends_at {
+                        v.tally.len()
+                    } else {
+                        0
+                    },
+                    need
+                ));
+            }
             let open_at = v.ends_at + p2pv::COLLECT_WINDOW;
             if now < open_at {
                 return Err(format!(
@@ -2236,7 +2252,7 @@ async fn main() {
                     "{} prices for round {}, median ${:.6}",
                     v.tally.len(),
                     v.tally_round,
-                    1e8 / v.tally_price() as f64
+                    1e8 / v.tally_price().max(1) as f64
                 );
             }
         }
