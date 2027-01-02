@@ -35,6 +35,8 @@
 //!   mwatt-net watch [--local | --nodes f]      the holder's watcher: same, without challenging
 //!   mwatt-net prices                    what each exchange says KAS/USDT is now
 //!   mwatt-net oracles-keygen            make 5 testnet oracle keys (you act as all five)
+//!   mwatt-net nodes-file <n> [port]     testnet: list n local nodes for --nodes (run node-sign for each)
+//!   mwatt-net p2p-tally                 every node price collected for this vault, and the median
 //!   mwatt-net kwh                       today's kWh price from the grid (NYISO day-ahead, public)
 //!   mwatt-net beacon-create <kas_usd>   put the price beacon on chain
 //!   mwatt-net beacon-update <kas_usd>   post a newer price (3 of 5 oracles sign)
@@ -610,6 +612,19 @@ async fn collect_round(
             "collected {} prices for round {round} - tx {id}",
             next.tally.len()
         );
+        // proof: which nodes were added and what each signed, plus the median so far
+        let added: Vec<String> = next
+            .tally
+            .iter()
+            .filter(|(i, _)| v.tally_round != round || !v.tally.iter().any(|(j, _)| j == i))
+            .map(|(i, p)| format!("node {i}: ${:.6}", 1e8 / *p as f64))
+            .collect();
+        println!("  added {}", added.join(", "));
+        println!(
+            "  median of all {} so far: ${:.6}",
+            next.tally.len(),
+            1e8 / next.tally_price() as f64
+        );
         wait_for(c, &address_of(k), id).await;
     }
 }
@@ -644,6 +659,14 @@ async fn p2p_act(
                     "{n} prices in; settle opens at DAA {open_at} (collection window)"
                 ));
             }
+            println!(
+                "settling: {} nodes signed round {}, median ${:.6} (lowest ${:.6}, highest ${:.6})",
+                v.tally.len(),
+                v.tally_round,
+                1e8 / v.tally_price() as f64,
+                1e8 / *v.tally_prices().iter().max().unwrap_or(&1) as f64,
+                1e8 / *v.tally_prices().iter().min().unwrap_or(&1) as f64
+            );
             let (tx, _) = cov::build_p2p_payout(k, &v, &u, false)?;
             (tx, None, "settled at the median of every node that signed")
         }
@@ -846,6 +869,12 @@ async fn node_loop(o: &Opts, index: usize, port: u16) {
             Some(px) => {
                 let mut l = log.lock().unwrap();
                 l.push(d, px);
+                if let Some(&(_, avg)) = l.log.last() {
+                    println!(
+                        "node {index}: DAA {d} sample ${px:.6}, 5-minute average ${:.6}",
+                        1e8 / avg as f64
+                    );
+                }
                 let _ = fs::write(&file, l.to_text());
             }
             None => {
@@ -2153,6 +2182,49 @@ async fn main() {
                 .and_then(|x| x.parse().ok())
                 .unwrap_or(8160 + i as u16);
             node_loop(&o, i, port).await
+        }
+        Some("nodes-file") => {
+            // testnet: list local nodes (node-sign <i> <port>) so the bots fetch real signed reports
+            let usage = "nodes-file <count> [first_port]";
+            let n: usize = o
+                .args
+                .get(1)
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| die(usage));
+            let first: u16 = o.args.get(2).and_then(|v| v.parse().ok()).unwrap_or(7700);
+            let keys = load_committee();
+            let lines: Vec<String> = (0..n.min(keys.len()))
+                .map(|i| {
+                    format!(
+                        "{i} http://127.0.0.1:{} {}",
+                        first + i as u16,
+                        hex::encode(cov::xonly(&keys[i]))
+                    )
+                })
+                .collect();
+            fs::write(&o.nodes, lines.join("\n") + "\n").unwrap_or_else(|e| die(&format!("{e}")));
+            println!(
+                "wrote {} with {} nodes on ports {first}..{}",
+                o.nodes,
+                lines.len(),
+                first + lines.len() as u16 - 1
+            );
+        }
+        Some("p2p-tally") => {
+            let (v, _) = load_p2p();
+            if v.tally.is_empty() {
+                println!("no prices collected yet for this vault");
+            } else {
+                for (i, p) in &v.tally {
+                    println!("node {i:2}  ${:.6}", 1e8 / *p as f64);
+                }
+                println!(
+                    "{} prices for round {}, median ${:.6}",
+                    v.tally.len(),
+                    v.tally_round,
+                    1e8 / v.tally_price() as f64
+                );
+            }
         }
         Some("kwh") => {
             match tokio::task::spawn_blocking(bots::fetch_kwh)
